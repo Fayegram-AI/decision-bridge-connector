@@ -1,9 +1,8 @@
 import type { IncomingMessage as HttpRequest, Server, ServerResponse } from 'node:http';
 import type { Connection, ConsumableIncomingConnector, ExecutionStore, Flow, IncomingConnector, OutgoingConnector, Registry, ResourceLimits, Runner, RunnerOptions } from '../index.mjs';
-export interface HttpConnectorOptions { name?: string; revision?: string; url: string; headers?: Record<string, string>; fetchImpl?: typeof fetch; timeoutMs?: number; idempotent?: boolean; idempotencyHeader?: string; maxPayloadBytes?: number; maxResponseBytes?: number; captureResponse?: boolean; method?: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; }
+export { createHttpConnector, type HttpConnectorOptions } from '../index.mjs';
 export interface FileConnectorOptions { name?: string; revision?: string; directory: string; overwrite?: boolean; pretty?: boolean; maxPayloadBytes?: number; }
 export interface ProcessConnectorOptions { name?: string; revision?: string; command: string; args?: string[]; cwd?: string; env?: Record<string, string>; timeoutMs?: number; killGraceMs?: number; maxInputBytes?: number; maxOutputBytes?: number; maxErrorBytes?: number; idempotent?: boolean; inputMode?: 'payload' | 'envelope'; }
-export function createHttpConnector(options: HttpConnectorOptions): OutgoingConnector;
 export function createFileConnector(options: FileConnectorOptions): OutgoingConnector;
 export function createProcessConnector(options: ProcessConnectorOptions): OutgoingConnector;
 export interface HttpOptions { authorizationTimeoutMs?: number; signal?: AbortSignal; runner: Runner; flow: string; authToken?: string; authorize?: (context: { action: string; args: unknown; flow: string; namespace: string; request: HttpRequest; signal: AbortSignal }) => boolean | Promise<boolean>; allowAdmin?: boolean; allowRun?: boolean; inputMode?: 'submission' | 'request' | 'event' | 'result'; reply?: 'admitted' | 'complete'; maxBytes?: number; replyTimeoutMs?: number; source?: string; host?: string; }

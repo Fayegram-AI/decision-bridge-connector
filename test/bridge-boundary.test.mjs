@@ -94,7 +94,9 @@ test('published routing diagnostics survive the connector boundary', async () =>
     const provider = name => ({ name, kind: 'decision', defaultModel: 'test', probabilitySource: 'native',
         async evaluate() { return { model: 'test', answers: { ready: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 1, output_tokens: 0 } }; } });
     const router = createDecisionRouter({ defaultRoute: 'default', policyRevision: 'r1', routes: { default: { provider: provider('default') }, selected: { provider: provider('selected') } } });
-    const runner = runnerFor(routedDecisionEvaluator(router, { callOptions: { route: 'selected' } }));
+    assert.throws(() => routedDecisionEvaluator(router, { callOptions: { timeoutMs: 0 } }), { code: 'CONFIGURATION_ERROR' });
+    assert.throws(() => routedDecisionEvaluator(router, { callOptions: { unexpected: undefined } }), { code: 'CONFIGURATION_ERROR' });
+    const runner = runnerFor(routedDecisionEvaluator(router, { callOptions: { route: 'selected', candidates: undefined, labels: undefined, timeoutMs: undefined } }));
     try {
         const result = await runner.run({ flow: 'main', kind: 'request', request });
         assert.equal(result.status, 'completed'); assert.equal(result.evaluation.result.meta.routing.selectedRoute, 'selected');

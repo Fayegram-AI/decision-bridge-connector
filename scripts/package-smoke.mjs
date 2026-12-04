@@ -47,20 +47,29 @@ try {
     const manifest = JSON.parse(await readFile(join(installed, 'package.json'), 'utf8'));
     assert.equal(manifest.name, expected.name, 'Installed package name differs from the checkout.');
     assert.equal(manifest.version, expected.version, 'Installed package version differs from the checkout.');
-    const installedCore = JSON.parse(await readFile(join(consumer, 'node_modules/@fayegram-ai/decision-bridge/package.json'), 'utf8'));
-    assert.equal(installedCore.version, expected.dependencies['@fayegram-ai/decision-bridge'], 'Incorrect core dependency installed.');
+    const corePackage = '@fayegram-ai/decision-bridge';
+    const expectedCore = expected.dependencies[corePackage];
+    assert.equal(manifest.dependencies?.[corePackage], expectedCore, 'Packaged Core dependency differs from the checkout.');
+    const installedCore = JSON.parse(await readFile(join(consumer, 'node_modules', corePackage, 'package.json'), 'utf8'));
+    assert.equal(installedCore.version, expectedCore, 'Incorrect core dependency installed.');
+    const resolveCore = cwd => command(process.execPath,
+        ['--input-type=module', '-e', `console.log(import.meta.resolve(${JSON.stringify(corePackage)}));`], cwd).trim();
+    assert.equal(resolveCore(installed), resolveCore(consumer), 'The Connector and consumer must resolve the same Core instance.');
     await writeFile(join(consumer, 'core-boundary.mjs'), coreScenario);
     console.log(command(process.execPath, ['core-boundary.mjs'], consumer).trim());
     // Resolve public imports from the fresh installation. Old records stay outside the package.
     const upgradeTest = 'cloudflare-extraction-upgrade.test.mjs';
-    await cp(join(root, 'test', upgradeTest), join(consumer, upgradeTest));
+    const consumerTests = [upgradeTest, 'http-delivery.test.mjs'];
+    for (const file of consumerTests) await cp(join(root, 'test', file), join(consumer, file));
     await mkdir(join(consumer, 'fixtures'));
     for (const file of ['clairic-core-0.1.8-queue.json', 'clairic-core-0.1.8.ndjson']) {
         await cp(join(root, 'test', 'fixtures', file), join(consumer, 'fixtures', file));
     }
-    console.log(command(process.execPath, ['--test', '--test-reporter=spec', upgradeTest], consumer).trim());
+    console.log(command(process.execPath, ['--test', '--test-reporter=spec', ...consumerTests], consumer).trim());
     // Inspect installed bytes even when an explicit archive bypasses the initial pack step.
     const shipped = await inventory(installed);
+    const guides = expected.files.filter(file => file.startsWith('docs/')).sort();
+    assert.deepEqual(shipped.filter(file => file.startsWith('docs/')), guides, 'Packaged guides differ from the explicit file list.');
     const examplesAllowed = new Set(manifest.files.filter(file => file.startsWith('examples/')));
     for (const file of shipped) assert(/^(src\/.*\.(mjs|d\.mts)|bin\/[^/]+\.mjs|schemas\/[^/]+\.json|docs\/[^/]+\.md)$/.test(file) ||
         examplesAllowed.has(file) || ['README.md', 'LICENSE', 'CHANGELOG.md', 'package.json'].includes(file), `Unexpected package file: ${file}`);
@@ -95,6 +104,7 @@ try {
     await cp(examples, join(installed, 'examples'), { recursive: true });
     await writeFile(join(installed, 'examples/.env'), 'DBC_PACKAGE_FIXTURE=local-only\n');
     await writeFile(join(installed, 'examples/local-settings.json'), '{"fixture":"local-only"}');
+    await writeFile(join(installed, 'docs/notes.md'), 'Local notes\n');
     // Explicit package directories must still exclude private environment variants.
     for (const name of ['.env.local', 'src/.env.local', 'src/node/.env.production',
         'bin/.env.test.mjs', 'docs/.env.local.md', 'schemas/.env.local.json'])

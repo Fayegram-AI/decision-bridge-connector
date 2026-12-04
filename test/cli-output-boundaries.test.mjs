@@ -46,6 +46,29 @@ test('invalid CLI reply choices cannot invoke inference or outgoing effects', as
     } finally { await rm(f.directory, { recursive: true, force: true }); }
 });
 
+test('CLI rejects invalid command arguments before opening resources', async () => {
+    const f = await fixture();
+    try {
+        for (const args of [['run', 'surplus'], ['run', '--kind', 'result'], ['status'], ['sttaus', 'task'], ['cancel', 'task', 'surplus'],
+            ['run', '--flow', 'a', '--kind', 'typo'], ['run', '--wait-ms', '0'], ['batch', '--wait', 'typo'],
+            ['serve', '--role', 'typo'], ['listen', 'missing']]) {
+            assert.equal(await main([...args, '--config', f.config], { stdin: f.input(), stdout: f.sink(), stderr: f.sink() }), 2);
+            await assert.rejects(access(join(f.directory, 'state.sqlite')), { code: 'ENOENT' });
+        }
+        await assert.rejects(access(f.effects), { code: 'ENOENT' });
+    } finally { await rm(f.directory, { recursive: true, force: true }); }
+});
+
+test('CLI raw status returns null for an absent task', async () => {
+    const f = await fixture();
+    let text = '';
+    const stdout = new Writable({ write(chunk, _encoding, callback) { text += chunk.toString(); callback(); } });
+    try {
+        assert.equal(await main(['status', 'missing', '--reply', 'raw', '--config', f.config], { stdout, stderr: f.sink() }), 0);
+        assert.equal(text, 'null\n');
+    } finally { await rm(f.directory, { recursive: true, force: true }); }
+});
+
 test('SIGINT cancels blocked CLI output and broken diagnostics cannot prevent cleanup', async () => {
     const f = await fixture(); const listeners = process.listenerCount('SIGINT');
     try {

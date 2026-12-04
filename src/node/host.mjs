@@ -7,6 +7,10 @@ import { acknowledgementFailure, replyFailure } from '../engine/receipts.mjs';
 import { cleanupDiagnostic, cleanupError, startupCleanupError } from './cleanup.mjs';
 export const HOST_DEPLOYMENT = Symbol('host-deployment');
 
+export function validateHostRole(role) {
+    assert(['all', 'ingress', 'worker'].includes(role), 'Invalid host role.');
+}
+
 function conflicts(left, right) {
     if (!left || !right) return false;
     if (left.stdio || right.stdio) return Boolean(left.stdio && right.stdio &&
@@ -19,7 +23,7 @@ export async function prepareHost({ runner, sources = runner.sources ?? {}, aggr
     drainMs = 30000, onError = () => {}, signal } = {}) {
     validateSignal(signal);
     if (signal?.aborted) throw abortError('host-startup');
-    assert(['all', 'ingress', 'worker'].includes(role), 'Invalid host role.');
+    validateHostRole(role);
     for (const value of [pollMs, maintenanceMs, drainMs]) assert(Number.isSafeInteger(value) && value > 0 && value <= 2147483647, 'Invalid host time limit.');
     const flows = signal ? await bounded(() => runner.ready, { signal, timeoutMs: 60000, stage: 'host-preparation' }) : await runner.ready;
     const sourceEntries = role === 'worker' ? [] : hostSources(sources, flows, aggregators, runner.capabilities?.durable);

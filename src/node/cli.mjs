@@ -1,9 +1,11 @@
 import { createReadStream } from 'node:fs';
 import { loadConfig, createConfiguredRunner, inspectConfiguration } from './configuration.mjs';
-import { createHost } from './host.mjs';
+import { createHost, validateHostRole } from './host.mjs';
 import { invoke } from './http-service.mjs';
 import { bindInput } from './incoming.mjs';
 import { jsonLines, readJson, writeStream } from './io.mjs';
+import { validateWait } from '../engine/runner.mjs';
+import { sourceBinding } from '../source-binding.mjs';
 import { assert, bounded, publicError } from '../util.mjs';
 import { VERSION } from '../contracts.mjs';
 import { cleanupDiagnostic, closeEvery } from './cleanup.mjs';
@@ -30,6 +32,11 @@ Stdout contains JSON or JSONL. Diagnostics use stderr. Exit codes: 0 success,
 1 operational failure, 2 invalid input/configuration, 130 interrupted.
 `;
 
+const inputCommands = new Set(['run', 'submit', 'preview', 'batch']);
+const singleCommands = new Set([...inputCommands, 'serve', 'list', 'inspect', 'import', 'openImport', 'recover', 'maintain']);
+const targetedCommands = new Set(['listen', 'status', 'get', 'retry', 'resolve', 'completion', 'resolve-evaluation',
+    'cancel', 'reprocess', 'redeliver', 'reevaluate', 'export', 'pause', 'resume', 'retryDelivery', 'openSnapshot']);
+
 function parse(argv) {
     const positional = []; const flags = {};
     for (let i = 0; i < argv.length; i++) {
@@ -39,7 +46,18 @@ function parse(argv) {
             assert(argv[i + 1] && !argv[i + 1].startsWith('--'), `Flag requires a value: ${key}`); flags[key] = argv[++i];
         } else positional.push(argv[i]);
     }
-    return { positional, flags };
+    const [command, target] = positional;
+    if (command === 'config') assert(target === 'inspect' && positional.length === 2, 'Use config inspect.');
+    else if (targetedCommands.has(command)) assert(positional.length === 2, `${command} requires exactly one target.`);
+    else {
+        assert(singleCommands.has(command), 'Unknown command. See --help.');
+        assert(positional.length === 1, `${command} does not accept a positional argument.`);
+    }
+    if (flags.kind !== undefined) assert(inputCommands.has(command) && flags.flow, '--kind requires --flow on an input command.');
+    const binding = inputCommands.has(command) && flags.flow ? sourceBinding({ flow: flags.flow, inputMode: flags.kind }) : undefined;
+    const waitFor = flags.wait ?? 'required'; const waitMs = Number(flags['wait-ms'] ?? 60000);
+    if (command === 'run' || command === 'batch') validateWait(waitFor, waitMs);
+    return { command, target, flags, binding, waitFor, waitMs };
 }
 
 /** The runner checks flow and transfer capacity before it asks for archive bytes. */
@@ -74,7 +92,7 @@ async function readPart(runner, taskId, path) {
     } finally { await runner.closeSnapshot(lease.id); }
 }
 async function output(value, flags, runner) {
-    if (!flags.reply || flags.reply === 'report') return value;
+    if (value === null || !flags.reply || flags.reply === 'report') return value;
     if (flags.reply === 'raw') return readPart(runner, value.taskId, ['result']);
     assert(flags.reply === 'final' && flags.policy, 'Final reply requires --policy.');
     return readPart(runner, value.taskId, ['policies', flags.policy, 'decision']);
@@ -99,7 +117,7 @@ export async function main(argv, { stdin = process.stdin, stdout = process.stdou
     const stop = () => { interrupted = true; controller.abort(); };
     process.once('SIGINT', stop); process.once('SIGTERM', stop);
     const operation = async () => { try {
-        const { positional: [command, target], flags } = parse(argv);
+        const { command, target, flags, binding, waitFor, waitMs } = parse(argv);
         validateReply(flags, command);
         assert(flags.config, '--config is required.');
         phase = 'configuration';
@@ -108,27 +126,31 @@ export async function main(argv, { stdin = process.stdin, stdout = process.stdou
             phase = 'operation';
             await writeStream(stdout, `${JSON.stringify(inspectConfiguration(loaded.config))}\n`, controller.signal); return 0;
         }
+        const hosting = command === 'serve' || command === 'listen';
+        const role = flags.role ?? loaded.config.host?.role ?? 'all';
+        if (hosting) validateHostRole(role);
+        if (command === 'listen') assert(Object.hasOwn(loaded.config.incoming, target), 'Incoming connection not found.');
         phase = 'startup';
         runner = await createConfiguredRunner(loaded.config, { baseDir: loaded.baseDir, signal: controller.signal });
         phase = 'operation';
-        if (command === 'serve' || command === 'listen') {
+        if (hosting) {
             const sources = command === 'listen' ? { [target]: runner.sources[target] } : runner.sources;
             assert(Object.values(sources).every(Boolean), 'Incoming connection not found.');
             host = await createHost({ ...loaded.config.host, runner, sources, signal: controller.signal,
-                role: flags.role ?? loaded.config.host?.role ?? 'all', onError: error => writeStream(stderr, `${JSON.stringify(error)}\n`, controller.signal) });
+                role, onError: error => writeStream(stderr, `${JSON.stringify(error)}\n`, controller.signal) });
             await new Promise(resolve => { if (controller.signal.aborted) resolve(); else controller.signal.addEventListener('abort', resolve, { once: true }); });
             return 130;
         }
         const input = async () => readJson(flags.input ?? '-', { stdin, signal: controller.signal, maxBytes: 1048576 });
         const wrap = value => {
-            const submission = flags.flow ? bindInput(value, { flow: flags.flow, inputMode: flags.kind ?? 'submission' }) : value;
+            const submission = binding ? bindInput(value, binding) : value;
             if (flags.reply === 'final') {
                 const definition = Object.hasOwn(loaded.config.flows, submission?.flow) ? loaded.config.flows[submission.flow] : null;
                 assert(definition, 'Reply requires a configured flow.'); validateReply(flags, command, definition);
             }
             return submission;
         };
-        const runOptions = { source: 'cli', signal: controller.signal, waitFor: flags.wait ?? 'required', waitMs: Number(flags['wait-ms'] ?? 60000) };
+        const runOptions = { source: 'cli', signal: controller.signal, waitFor, waitMs };
         if (command === 'batch') {
             const stream = !flags.input || flags.input === '-' ? stdin : createReadStream(flags.input);
             let failed = false;

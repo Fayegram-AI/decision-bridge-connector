@@ -1,6 +1,6 @@
 {
   "name": "@fayegram-ai/decision-bridge-connectors",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Portable task execution, application policies and reliable integrations for Decision Bridge",
   "type": "module",
   "license": "MIT",
@@ -74,7 +74,14 @@
     "examples/recovery.mjs",
     "examples/redis.config.json",
     "examples/task.json",
-    "docs",
+    "docs/README.md",
+    "docs/ARCHITECTURE.md",
+    "docs/DATA.md",
+    "docs/EVALUATORS.md",
+    "docs/INCOMING.md",
+    "docs/INTEGRATIONS.md",
+    "docs/NODE.md",
+    "docs/POLICIES.md",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -92,7 +99,7 @@
     "test:scale": "node scripts/qualify.mjs"
   },
   "dependencies": {
-    "@fayegram-ai/decision-bridge": "0.1.9",
+    "@fayegram-ai/decision-bridge": "0.1.10",
     "ajv": "8.20.0",
     "es-module-lexer": "3.0.4"
   },

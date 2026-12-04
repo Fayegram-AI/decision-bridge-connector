@@ -53,6 +53,8 @@ be reused without sharing validation state between runner instances.
 
 HTTP response capture and process/MCP response receipts can feed an explicitly configured
 `nextFlow`. The next flow accepts an event containing the captured response and owns validation.
+If the receipt marks the response unavailable, the chain fails with `RESPONSE_UNAVAILABLE`
+before admitting a child. The original delivery remains acknowledged.
 Configure `chainRetry` separately from recipient `retry`, for example
 `{ maxAttempts: 5, timeoutMs: 60000, delayMs: 100, maxDelayMs: 5000 }` for an application that
 permits five admission attempts within one minute. Choose the values for your application's
@@ -103,6 +105,84 @@ budget. A syntactically valid JSON body that exceeds the value limit is marked u
 Store `close()` immediately rejects new domain operations with `STORE_CLOSED` and waits for accepted
 operations, including staged values, pool acquisition and retries, before releasing owned resources.
 Repeated calls share the same shutdown result. A borrowed PostgreSQL pool remains open after the store drains.
+
+## HTTP delivery
+
+Use `createHttpConnector` from the SDK root in Node.js, browsers, or Cloudflare
+Workers. The `/node` entry point exports the same adapter and `HttpConnectorOptions`
+type. The following example sends existing evidence without calling a provider.
+Save it as `webhook.mjs` in your application.
+
+```js
+import { ConnectorError, createHttpConnector, createRunner } from '@fayegram-ai/decision-bridge-connectors';
+
+export async function sendEvidence(url) {
+    const runner = createRunner({
+        validators: {
+            evidence: {
+                revision: '1',
+                validate(value) {
+                    if (typeof value?.verified !== 'boolean') {
+                        throw new ConnectorError('INVALID_RESULT', 'Expected a boolean verified field.');
+                    }
+                    return value;
+                },
+            },
+        },
+        connectors: { webhook: createHttpConnector({ url }) },
+        flows: {
+            audit: {
+                revision: '1', inputs: ['result'], validator: 'evidence',
+                connections: [{ id: 'send', connector: 'webhook', when: 'evaluation.succeeded', payload: 'raw-result' }],
+            },
+        },
+    });
+    try {
+        const input = { flow: 'audit', kind: 'result', result: { verified: true } };
+        const preview = await runner.preview(input);
+        await runner.closeSnapshot(preview.snapshot.id);
+        return await runner.run(input);
+    } finally {
+        await runner.close();
+    }
+}
+```
+
+Call `sendEvidence(url)` with the final HTTPS endpoint you control. HTTP is also
+allowed on loopback. For example, with a local recipient listening on port 8787,
+run this command from the application directory.
+
+```sh
+node --input-type=module -e "import { sendEvidence } from './webhook.mjs'; console.log((await sendEvidence('http://127.0.0.1:8787/audit')).deliveryCounts)"
+```
+
+Preview sends nothing. The run posts `{"verified":true}`. A `2xx` response
+records one acknowledged delivery even if optional response capture later fails.
+The adapter uses `redirect: 'manual'`. A `301`, `302`, `303`, `307`, `308`,
+or browser `opaqueredirect` fails the attempt without following the redirect
+or automatically retrying it. An earlier attempt with unconfirmed acceptance
+can still leave the delivery `unknown`. On Workers, webhook delivery needs no
+redirect compatibility flag. Flows that also call a provider have separate
+[provider transport requirements](EVALUATORS.md#provider-requests-on-cloudflare-workers).
+
+Response capture is off by default. Set `captureResponse: true` on the adapter
+if a connection uses `nextFlow` or you need the response in the receipt.
+The default limits are 8 MiB for the outgoing body (`maxPayloadBytes`) and
+64 KiB for the captured response (`maxResponseBytes`). The adapter's
+`timeoutMs` defaults to 30,000. A shorter connection deadline still applies.
+
+The runner sends the delivery ID in `idempotency-key` on every attempt. To
+use another header, set `idempotencyHeader` to an application-controlled name
+such as `x-delivery-key`. The adapter rejects reserved names and keys that
+header processing would change. Enable `idempotent` only if the recipient
+can safely handle repeated deliveries.
+
+For cross-origin browser requests, the recipient must allow the application
+origin, method, and request headers, including `content-type`, the configured idempotency header,
+`x-decision-task-id`, and `x-decision-delivery-id`. Expose `x-request-id` and
+`retry-after` if the adapter needs to read them. Keep secret credentials on the
+server. If the browser hides the response or the connection fails, the recipient
+may already have acted. Check its records before retrying an `unknown` delivery.
 
 ## HTTP and MCP hosts
 

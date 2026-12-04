@@ -139,8 +139,9 @@ Consume or write each chunk as it arrives. If you stop reading, break out of the
 initiates snapshot cleanup even while the consumer is paused.
 
 `importTask(byteIterable, { flow, signal })` accepts a synchronous or asynchronous
-iterable of byte chunks. Supply one complete archive with each frame appearing once
-in sequence. To retry a file import, start again from the first frame. The runner
+iterable of byte chunks. Choose a destination flow that accepts `result` input.
+Supply one complete archive with each frame appearing once in sequence. To retry a
+file import, start again from the first frame. The runner
 closes its stream-owned leases on completion or failure. If cleanup cannot reach
 the store, the lease expires under `transferIdleMs`.
 

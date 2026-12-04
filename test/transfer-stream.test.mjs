@@ -8,6 +8,18 @@ const settings = { validators: { v: { revision: '1', validate: value => value } 
 const input = { flow: 'a', kind: 'result', result: { verified: true } };
 const target = { flow: 'a' };
 
+test('a request-only flow rejects import before allocating a lease or opening the archive', async () => {
+    const store = createMemoryStore();
+    const runner = createRunner({ ...settings, store: { ...store, openImport: assert.fail },
+        evaluators: { e: { revision: '1', execute: assert.fail } },
+        flows: { requestOnly: { revision: '1', inputs: ['request'], evaluator: 'e' } } });
+    const options = { flow: 'requestOnly' };
+    try {
+        await assert.rejects(runner.openImport(options), /destination must accept result input/);
+        await assert.rejects(runner.importTask({ [Symbol.asyncIterator]: assert.fail }, options), /destination must accept result input/);
+    } finally { await runner.close(); await store.close(); }
+});
+
 test('file imports require one ordered archive and explicit sessions retain frame retries', async () => {
     const runner = createRunner({ ...settings, limits: { maxTransfers: 1 } });
     try {

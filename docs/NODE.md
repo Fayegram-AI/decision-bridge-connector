@@ -84,6 +84,8 @@ including oversized records, blank lines, and invalid UTF-8, use `ok: false` and
 Single JSON input and each JSONL record have a 1 MiB wire limit, independent of the store's
 `limits.maxBytes`. Raising the store limit does not raise the CLI input limit. Streaming
 `import` uses the separate [transfer limits](DATA.md#limits-and-storage).
+Use `--flow NAME --kind request|event|result` to submit a value without a submission envelope.
+`listen NAME` selects a source by its name in `incoming`.
 Stdout carries JSON for single commands, JSONL for batch results, and NDJSON frames for
 exports. Help and version print text. Diagnostics use stderr. Exit code 0 indicates
 command success, including a policy review or abstention. An execution report with
@@ -100,7 +102,8 @@ before their durable changes begin. Already-started database transactions may fi
 
 `--reply report|raw|final` selects caller output independently of outgoing connections.
 `final` requires `--policy NAME`. Raw and final output return JSON `null` when the selected
-value is absent. The report exposes `evaluation.hasResult` to distinguish a saved JSON
+value is absent. `status TASK_ID --reply raw` also returns JSON `null` when the task is
+missing. The report exposes `evaluation.hasResult` to distinguish a saved JSON
 `null` result from a missing result.
 
 `run` and `batch` default to `--wait required --wait-ms 60000`. The wait can return the
@@ -113,6 +116,11 @@ hosting to keep processing queued deliveries independently of the command.
 Administrative commands are `retry DELIVERY_ID`, `resolve DELIVERY_ID`, `completion DELIVERY_ID`,
 `cancel TASK_ID`, `reprocess TASK_ID`, `redeliver TASK_ID --flow NAME`, `reevaluate TASK_ID`,
 `export TASK_ID` (NDJSON stdout), `import --flow NAME` (NDJSON input), `recover`, `maintain`, `pause FLOW`, and `resume FLOW`.
+
+`retry` requeues a definite failure with a saved payload and remaining retry allowance.
+It returns after requeueing. A worker for the same store, namespace, and saved runtime
+revision dispatches the delivery. Use `status TASK_ID` to check the outcome.
+
 `resolve` reads `{ "status": "acknowledged" }` or `{ "status": "failed" }` from input; completion
 reads `{ "status": "completed" }` or `{ "status": "failed" }`. `--options FILE` supplies operation
 options such as a list cursor/limit or destination pause settings. Keep unknown outcomes held
@@ -156,6 +164,9 @@ Readiness uses current activity failures separately from that history. Successfu
 maintenance operations clear their own failure; rejected individual messages do not mark the
 host unavailable. A failed iterable source remains unready until the host is restarted.
 Messages with an acknowledgement callback require durable storage before admission.
+
+### Spool sources
+
 Spool polling advances through sorted pages of queued files and wraps, so retryable files in an
 earlier page cannot indefinitely hide later input. Processing-lease recovery has its own cursor.
 New spool claims use short directories containing the original file, preserving long and Unicode
@@ -172,6 +183,8 @@ with their original bytes; the source continues to later files. Normalized submi
 governed separately by the store's byte limit. Transient admission and storage failures retain
 their existing recovery behavior.
 
+### Shutdown
+
 Runner shutdown waits for in-flight admission, claims, administrative mutations, caller replies
 and source acknowledgements. Preview validation/planning and preflight for derived executions
 and imports also participate in draining. Already accepted derived/import operations may finish
@@ -185,6 +198,8 @@ Final host, configured-runner and service shutdown reject when owned resource cl
 after attempting the remaining cleanup. SDK errors retain aggregate causes; host `onError`
 receives sanitized diagnostics. The CLI returns operational failure code 1 if cleanup fails
 after an otherwise successful operation, preserving earlier failure or interruption codes.
+
+### Configuration reload
 
 `createService(config, options)` adds programmatic configuration reload through
 `reload(newConfig)`. Service hosts use `config.host`

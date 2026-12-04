@@ -12,6 +12,11 @@ import { ADMISSION_LIFETIME, createAdmissionLifetime } from './admission-lifetim
 import { AGGREGATE_EVENT } from './aggregation-values.mjs';
 import { acknowledgementFailure } from './receipts.mjs';
 
+export function validateWait(waitFor, waitMs) {
+    assert(Number.isSafeInteger(waitMs) && waitMs > 0 && waitMs <= 2147483647, 'Invalid wait budget.');
+    assert(['admitted', 'evaluated', 'required', 'settled'].includes(waitFor), 'Unknown wait milestone.');
+}
+
 /** One application service powers embedded, command-line and network hosts. */
 export function createRunner(options) {
     const identity = runnerIdentity(options);
@@ -147,8 +152,8 @@ export function createRunner(options) {
             return submit(input, context);
         },
         async run(input, { signal, waitMs = 60000, waitFor = 'required', source, report } = {}) {
-            validateSignal(signal); assert(Number.isSafeInteger(waitMs) && waitMs > 0 && waitMs <= 2147483647, 'Invalid wait budget.');
-            assert(['admitted', 'evaluated', 'required', 'settled'].includes(waitFor), 'Unknown wait milestone.');
+            validateSignal(signal);
+            validateWait(waitFor, waitMs);
             reportOptions(report);
             if (signal?.aborted) throw abortError('admission');
             const admitted = await submit(input, { source, signal });
@@ -156,8 +161,7 @@ export function createRunner(options) {
         },
         async execute(taskId, { signal, waitMs = 60000, waitFor = 'required', report } = {}) {
             validateSignal(signal);
-            assert(Number.isSafeInteger(waitMs) && waitMs > 0 && waitMs <= 2147483647, 'Invalid wait budget.');
-            assert(['admitted', 'evaluated', 'required', 'settled'].includes(waitFor), 'Unknown wait milestone.');
+            validateWait(waitFor, waitMs);
             const display = reportOptions(report);
             const end = performance.now() + waitMs;
             let current;
