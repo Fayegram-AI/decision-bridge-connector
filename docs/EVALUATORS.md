@@ -47,6 +47,17 @@ isolated configured runners.
 The `live` result validator and [Live controller integrations](INTEGRATIONS.md#live) handle
 incoming native notifications separately from request evaluation.
 
+### Provider requests on Cloudflare Workers
+
+Decision Bridge 0.1.10 uses `redirect: 'error'` in its default HTTP transport.
+For a Worker with a compatibility date before `2026-12-22`, enable
+`fetch_redirect_error`. For dates on or after `2026-12-22`, the flag is
+enabled by default. When it is disabled, Workers rejects the
+provider request before dispatch. See [Cloudflare's compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#reject-redirects-in-fetch).
+
+Direct Workers AI bindings use `env.AI.run()`. Both these bindings and
+[outgoing webhooks](INTEGRATIONS.md#http-delivery) work without this flag.
+
 ## External evaluators
 
 A registered evaluator declares an immutable nonempty `revision`, optional
@@ -134,8 +145,8 @@ Use a routed evaluator when a single flow should choose among compatible configu
 In the SDK, construct a router from `@fayegram-ai/decision-bridge/routing` and wrap it with
 `routedDecisionEvaluator` or `routedExtractionEvaluator`. Their `callOptions` can set a
 concrete `route`, narrow `candidates`, supply `labels`, and configure ambiguity callbacks.
-The Node `routing` evaluator constructs the corresponding router from `options.routing`;
-`options.operation: 'extraction'` selects extraction, otherwise it uses decision routing.
+The Node `routing` evaluator requires `options.routing.defaultRoute`. The `options.operation`
+setting defaults to `decision`. Set it to `extraction` for extraction flows.
 
 A concrete route selects its target directly. Experimental `auto` mode considers only
 declared candidates. It filters for enabled/configured targets, operation/request
@@ -144,6 +155,18 @@ rules and priorities. Decision-assisted policy can invoke a configured selector 
 explicit acceptance thresholds. An unresolved choice can request configured clarification
 or fail with a routing error. Inspect routing diagnostics and evaluate the policy with
 representative requests before relying on automatic selection.
+
+For native OpenRouter decision and extraction requests, automatic routing can
+filter candidates by the input types advertised in the model catalog.
+Execution fetches the catalog when needed and caches it in memory for eight hours
+by default. A named route or an explicit request model bypasses discovery. In Node
+configuration, set `options.routing.routes.auto.openRouterCatalog` to `false` to disable
+discovery or supply `{ "ttlMs": 7200000 }` to refresh after two hours. See the
+[OpenRouter catalog guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/ROUTING.md#openrouter-catalog).
+
+When the Node routing evaluator finds no eligible route before calling a model,
+the execution can settle as `failed` with `NO_ELIGIBLE_ROUTE`. Check the error's
+routing diagnostics for the candidate outcomes.
 
 The router consumes its own provider/route contract. Adding an arbitrary external evaluator
 to the Connector registry does not add a router candidate. Adapt that service to the router's
@@ -181,7 +204,7 @@ const request = {
 ```
 
 CLI JSONL batch submits ordinary Gemini decision calls through the same flow. See
-Core's [Gemini guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.9/docs/guides/GEMINI_DECISIONS.md)
+Core's [Gemini guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/GEMINI_DECISIONS.md)
 for provider MIME support and transport budgets.
 
 Explicit resolution produces Core result `meta.schemaVersion: 8`. Documents, remote
@@ -252,8 +275,12 @@ const report = await runner.run({
 });
 ```
 
-The encoded request must fit both Connector input limits and Core's attachment limits.
-Cloudflare responses can contain null spans. See the [Core extraction guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.9/docs/guides/EXTRACTION.md).
+Both Clairic models also accept computed fields,
+booleans, enums, objects, and lists of structured rows. Images can specify
+clockwise rotation. The encoded request must fit both Connector input limits
+and Core's attachment limits. Cloudflare responses can contain null spans.
+See the [Core extraction guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/EXTRACTION.md)
+for field examples, attachment limits, and response metadata.
 
 Configured direct Cloudflare evaluators check queued requests against the provider's
 limits before the worker records invocation. For the same check in an embedded runner,

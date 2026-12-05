@@ -39,8 +39,10 @@ export async function executeChain(task, job, { store, chain, signal }) {
     let child; let admissionSignal;
     try {
         const delivered = await store.getJob(task.namespace, job.deliveryId);
-        const response = delivered?.receipt?.receipt?.response;
-        assert(response !== undefined, 'Chaining requires a captured downstream response.', 'RESPONSE_UNAVAILABLE');
+        const evidence = delivered?.receipt?.receipt;
+        const response = evidence?.response;
+        assert(response !== undefined && evidence.responseUnavailable !== true,
+            'Chaining requires a captured downstream response.', 'RESPONSE_UNAVAILABLE');
         if (job.deadlineAt !== null && job.deadlineAt !== undefined) {
             assert(job.deadlineAt > Date.now(), 'Child admission deadline elapsed.', 'ADMISSION_EXPIRED');
             child = await bounded(childSignal => {

@@ -136,8 +136,8 @@ optional HTTP or MCP response capture is interrupted, acceptance remains acknowl
 receipt has `responseUnavailable: true`. A checkpoint whose storage writes never succeeded cannot establish
 durable acceptance after a crash. Late callbacks from expired or settled attempts are rejected.
 
-`retryDelivery` retries a prepared payload after definite failure within its original attempt/expiry
-limits. Output-planning failures have no dispatchable payload and cannot be retried this way.
+`retryDelivery` requeues a prepared payload after definite failure within its original attempt and
+expiry limits. Output-planning failures have no dispatchable payload and cannot be retried this way.
 Use an explicit new execution to validate and plan those outputs again. Workers reject saved
 pending deliveries without a prepared payload before invoking the recipient.
 Automatic retries wake by the earlier of their retry time, delivery expiry, or evidence freshness
@@ -289,8 +289,10 @@ and idempotent; child IDs are available through job inspection. Root depth and e
 ceilings persist across chaining, reprocessing, redelivery and reevaluation. A destination can
 tighten either ceiling; a more permissive destination cannot reset it. Imports create a newly
 authorized root lineage.
-A parent records child admission, not the child's eventual business completion. Payloads without
-a captured response cannot be chained.
+A parent records child admission. The child tracks its own completion.
+If the captured response is missing or marked `responseUnavailable: true`,
+the chain fails with `RESPONSE_UNAVAILABLE` and admits no new child. The
+delivery keeps its acknowledgement. A captured JSON `null` is an available response.
 An uncertain child-admission or parent-link write remains recoverable. Recovery reuses the stable
 child admission key to attach the existing child instead of creating another execution.
 

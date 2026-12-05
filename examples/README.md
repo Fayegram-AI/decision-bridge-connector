@@ -25,8 +25,8 @@ persistent stores where later commands/workers need saved state; see [storage](.
 | `process-receiver.mjs` | Configure a process connector with the Node executable, this script's absolute path in `args`, and a local placement label. |
 | `recovery.mjs` | Run `node connector-examples/recovery.mjs PATH` with the configuration for your store. It recovers expired leases and lists up to 25 active tasks. See [state and recovery](../docs/ARCHITECTURE.md#state-and-recovery) for unknown outcomes. |
 
-The offline evaluator is a deterministic fixture for integration learning. Replace it with a
-registered real evaluator before interpreting its output as model evidence. Structural schema
-validation establishes data shape, not evidence authenticity. Thresholds are illustrative.
+The offline evaluator returns deterministic sample data. To obtain model evidence,
+configure a provider-backed evaluator. Schema validation checks the shape of the data.
+Your application must establish its authenticity. The example thresholds are illustrative.
 Custom evaluators can call an external service directly. Registering several does not select
 among them automatically; see [evaluator contracts and routing](../docs/EVALUATORS.md).

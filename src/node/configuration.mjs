@@ -2,7 +2,7 @@ import { resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { hostname } from 'node:os';
 import Ajv from 'ajv';
-import { createBridge, createProvider } from '@fayegram-ai/decision-bridge';
+import { createBridge, createProvider, DecisionError } from '@fayegram-ai/decision-bridge';
 import { createGenerativeProvider } from '@fayegram-ai/decision-bridge/custom/generative';
 import { createExtractionProvider } from '@fayegram-ai/decision-bridge/extraction';
 import { createDecisionRouter, createExtractionRouter } from '@fayegram-ai/decision-bridge/routing';
@@ -24,6 +24,10 @@ import { providerCredentials, routingCredentials } from './provider-credentials.
 
 const objectSchema = { type: 'object' };
 const storageIdentities = new WeakMap();
+
+class RouteSelectionFailure extends DecisionError {
+    toJSON() { return { ...super.toJSON(), ambiguous: false }; }
+}
 
 /** Reload safety metadata stays private; resolved settings never enter saved plans or reports. */
 export function configuredStorageIdentity(runner) { return storageIdentities.get(runner); }
@@ -120,9 +124,28 @@ export async function createConfiguredRunner(input, { baseDir = process.cwd(), e
             validationOptions: request => provider.getResultValidationOptions?.(request.model) ?? {} });
     });
     define('evaluator', 'extraction', settings => extractionEvaluator(createExtractionProvider(providerCredentials({ type: 'cloudflare-extraction', ...settings.provider }, env)), { revision: settings.revision ?? '1' }));
-    define('evaluator', 'routing', settings => settings.operation === 'extraction'
-        ? routedExtractionEvaluator(createExtractionRouter(routingCredentials(settings.routing, env)), { revision: settings.revision ?? '1' })
-        : routedDecisionEvaluator(createDecisionRouter(routingCredentials(settings.routing, env)), { revision: settings.revision ?? '1' }));
+    define('evaluator', 'routing', settings => {
+        keysOnly(settings, ['operation', 'routing', 'revision'], 'Routing evaluator settings');
+        const { operation = 'decision' } = settings;
+        const revision = settings.revision ?? '1';
+        assert(['decision', 'extraction'].includes(operation), 'Routing evaluator operation must be decision or extraction.');
+        const routing = routingCredentials(settings.routing, env);
+        assert(typeof routing?.defaultRoute === 'string', 'Configured routing requires a defaultRoute.');
+        const evaluator = operation === 'extraction'
+            ? routedExtractionEvaluator(createExtractionRouter(routing), { revision })
+            : routedDecisionEvaluator(createDecisionRouter(routing), { revision });
+        return Object.freeze({ ...evaluator, async execute(request, context) {
+            try { return await evaluator.execute(request, context); }
+            catch (error) {
+                // Declarative routers have no application callbacks. Preserve uncertainty after any model call.
+                if (error instanceof DecisionError && ['NO_ELIGIBLE_ROUTE', 'ROUTE_UNAVAILABLE'].includes(error.code) &&
+                    error.routing?.attempts?.length === 0 && error.routing.selector === undefined) {
+                    throw new RouteSelectionFailure(error.message, error.toJSON());
+                }
+                throw error;
+            }
+        } });
+    });
     define('validator', 'live', async () => {
         const { validateLiveDecisionNotification } = await import('../integrations/live.mjs');
         return { revision: '1', provenance: 'structural', validate: value => ({ notification: validateLiveDecisionNotification(value.notification) }) };

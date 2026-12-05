@@ -33,9 +33,11 @@ function routingOptions(options) {
   assert(Object.getOwnPropertySymbols(options).length === 0 &&
     Object.values(Object.getOwnPropertyDescriptors(options)).every(descriptor => descriptor.enumerable && 'value' in descriptor),
   'Routing call options cannot contain symbols or accessors.');
-  const { signal, onAmbiguity, ...json } = options;
+  const { signal, onAmbiguity, ...settings } = options;
   validateSignal(signal);
   assert(onAmbiguity === undefined || typeof onAmbiguity === 'function', 'onAmbiguity must be a function.');
+  // Bridge applies defaults to omitted and undefined top-level call settings alike.
+  const json = Object.fromEntries(Object.entries(settings).filter(([, value]) => value !== undefined));
   if (json.timeoutMs !== undefined) assert(Number.isSafeInteger(json.timeoutMs) && json.timeoutMs > 0 && json.timeoutMs <= 2147483647,
     'Invalid routing timeout.');
   // Clone configuration data while borrowing the explicit callback and signal.

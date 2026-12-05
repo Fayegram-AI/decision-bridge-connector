@@ -5,6 +5,14 @@ import { ADMISSION_OWNER } from './admission-owner.mjs';
 /** Stream ownership is local to the iterator; explicit sessions use renewable leases. */
 export function runnerTransfers({ store, namespace, ready, track, trackAdmission, submit, get, signal: lifetime }) {
     const owned = new Set();
+    async function importDestination(flow) {
+        const flows = await ready;
+        assert(typeof flow === 'string' && Object.hasOwn(flows, flow), 'Import requires an explicitly authorized flow.');
+        const target = flows[flow];
+        assert(target.inputs.includes('result'), 'Import destination must accept result input.');
+        return target;
+    }
+
     function ownLease(close, signal) {
         let closing;
         function release() {
@@ -39,9 +47,8 @@ export function runnerTransfers({ store, namespace, ready, track, trackAdmission
         async readExportFrames(snapshotId, query) { return track(() => store.readExportFrames(namespace, snapshotId, query)); },
         async openImport({ flow } = {}) {
             return track(async () => {
-                const flows = await ready;
-                assert(typeof flow === 'string' && Object.hasOwn(flows, flow), 'Import requires an explicitly authorized flow.');
-                return store.openImport(namespace, flow, flows[flow].runtimeRevision);
+                const target = await importDestination(flow);
+                return store.openImport(namespace, flow, target.runtimeRevision);
             });
         },
         async appendImport(transferId, frame) { return track(() => store.appendImport(namespace, transferId, frame)); },
@@ -81,10 +88,9 @@ export function runnerTransfers({ store, namespace, ready, track, trackAdmission
             const combined = signal ? AbortSignal.any([signal, lifetime]) : lifetime;
             if (combined.aborted) throw abortError('import');
             return trackAdmission(async () => {
-                const flows = await ready;
-                assert(typeof flow === 'string' && Object.hasOwn(flows, flow), 'Import requires an explicitly authorized flow.');
+                const target = await importDestination(flow);
                 if (combined.aborted) throw abortError('import');
-                const lease = await store.openImport(namespace, flow, flows[flow].runtimeRevision);
+                const lease = await store.openImport(namespace, flow, target.runtimeRevision);
                 const release = ownLease(() => store.closeImport(namespace, lease.id));
                 try {
                     // A file contains one ordered archive. Explicit appendImport sessions allow retries.

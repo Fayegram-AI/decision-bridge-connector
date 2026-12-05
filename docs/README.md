@@ -1,12 +1,13 @@
 # Connector documentation
 
-Decision Bridge Connectors 0.1.2 provides an embeddable execution SDK, transport adapters,
+Decision Bridge Connectors 0.1.3 provides an embeddable execution SDK, transport adapters,
 and a CLI/service host. Configuration, persisted stores, summaries, process envelopes, and
 transfers use schema version 3.
 
 | Task | Guide |
 | --- | --- |
 | Start with an embedded flow or offline CLI example | [Package README](../README.md) |
+| Send a result to a webhook in Node.js, a browser, or Cloudflare Workers | [HTTP delivery](INTEGRATIONS.md#http-delivery) |
 | Understand execution ownership, guarantees, scheduling, and recovery | [Architecture](ARCHITECTURE.md) |
 | Use Bridge or an external evaluator; configure provider selection | [Evaluators and routing](EVALUATORS.md) |
 | Extract fields from PDFs with Clairic or Clairic Flash | [Cloudflare extraction](EVALUATORS.md#cloudflare-extraction) |
@@ -15,7 +16,6 @@ transfers use schema version 3.
 | Receive tasks and correlate source contributions | [Incoming connections](INCOMING.md) |
 | Map data, apply application policies, or use in-memory fan-in | [Policies and mappings](POLICIES.md) |
 | Install integration peers or implement connectors, stores, and extensions | [Integration contracts](INTEGRATIONS.md) |
-| Contribute changes or verify an archive | [Development and verification](DEVELOPMENT.md) |
 | Find example configuration requirements | [Examples](../examples/README.md) |
 | Review version changes | [Changelog](../CHANGELOG.md) |
 

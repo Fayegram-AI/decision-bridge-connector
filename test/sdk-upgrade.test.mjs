@@ -108,6 +108,81 @@ test('lazy decision and extraction routes capture aliases without consulting lat
     assert.equal(headers.length, 2);
 });
 
+test('configured OpenRouter discovery runs at dispatch and reuses the endpoint catalog', async t => {
+    for (const operation of ['decision', 'extraction']) await t.test(operation, async t => {
+        const extraction = operation === 'extraction';
+        const modality = extraction ? 'image' : 'audio';
+        const endpoint = extraction ? '/api/alpha/extractions' : '/api/alpha/decisions';
+        const models = ['vendor/text-only', 'vendor/multimodal'];
+        const calls = [];
+        let compatible = true;
+        t.mock.method(globalThis, 'fetch', async (url, init) => {
+            if (init.method === 'GET') {
+                calls.push(new URL(url).searchParams.get('endpoints'));
+                return Response.json({ data: models.map((id, index) => ({ id, architecture: { input_modalities: [index && compatible ? modality : 'text'] } })) });
+            }
+            const { model } = JSON.parse(init.body);
+            calls.push(model);
+            return Response.json({ model, usage: { input_tokens: 1, output_tokens: 0 }, answers: extraction
+                ? { value: { type: 'text', value: 'Ada' } } : { ready: { type: 'noul', noul: 0.8 } } });
+        });
+        const route = model => ({ config: { type: extraction ? 'openrouter-extraction' : 'openrouter-decisions', model } });
+        const routing = { defaultRoute: 'auto', routes: {
+            auto: { policy: 'deterministic', candidates: ['text', 'media'], priority: ['text', 'media'], openRouterCatalog: { ttlMs: 60000 } },
+            text: route(models[0]), media: route(models[1]),
+        } };
+        const settings = { schemaVersion: 3,
+            evaluators: { e: { type: 'routing', options: { operation, routing } } },
+            flows: { a: { revision: '1', inputs: ['request'], evaluator: 'e', operation } } };
+        const runtime = { env: { OPENROUTER_API_KEY: 'fixture' } };
+        const input = { flow: 'a', kind: 'request', request: extraction
+            ? { images: ['data:image/webp;base64,UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'], fields: { value: { type: 'text' } } }
+            : { input: [{ type: 'audio', dataUrl: 'data:audio/wav;base64,YQ==' }], questions: request.questions } };
+        const runner = await createConfiguredRunner(settings, runtime);
+        try {
+            const preview = await runner.preview(input);
+            assert.equal(preview.inference, false);
+            assert.equal(preview.delivery, false);
+            assert.deepEqual(calls, []);
+            const explicit = await runner.run({ ...input, request: { ...input.request, model: models[0] } });
+            assert.equal(explicit.status, 'completed', JSON.stringify(explicit.errors));
+            assert.deepEqual(calls, [models[0]]);
+            for (let index = 0; index < 2; index++) {
+                const report = await runner.run(input);
+                assert.equal(report.status, 'completed', JSON.stringify(report.errors));
+                const { task } = await runner.store.get(report.taskId, runner.namespace);
+                assert.equal(task.result.meta.routing.selectedRoute, 'media');
+            }
+            assert.deepEqual(calls, [models[0], endpoint, models[1], models[1]]);
+        } finally { await runner.close(); }
+        compatible = false;
+        calls.length = 0;
+        const incompatible = await createConfiguredRunner(settings, runtime);
+        try {
+            const report = await incompatible.run(input);
+            const { task } = await incompatible.store.get(report.taskId, incompatible.namespace);
+            assert.equal(report.status, 'failed');
+            assert.equal(task.errors[0].code, 'NO_ELIGIBLE_ROUTE');
+            assert.equal(task.errors[0].ambiguous, false);
+            assert.deepEqual(task.errors[0].routing.attempts, []);
+            assert.deepEqual(calls, [endpoint]);
+        } finally { await incompatible.close(); }
+    });
+});
+
+test('configured routing rejects an invalid operation or absent default route at startup', async () => {
+    const routing = { defaultRoute: 'primary', routes: { primary: { config: {
+        type: 'openrouter-decisions', model: 'vendor/model', apiKey: 'fixture',
+    } } } };
+    const start = options => createConfiguredRunner({ schemaVersion: 3,
+        evaluators: { e: { type: 'routing', options } },
+        flows: { a: { revision: '1', inputs: ['request'], evaluator: 'e' } } });
+    await assert.rejects(start({ operation: 'extracton', routing }), /operation must be decision or extraction/);
+    await assert.rejects(start({ routing: { routes: routing.routes } }), /requires a defaultRoute/);
+    const runner = await start({ routing, revision: null });
+    await runner.close();
+});
+
 test('Live item acknowledgements retain additive native fields through the attachment', async () => {
     let receive; const notifications = [];
     const item = { id: 'fixture-item', role: 'user', content: 'Fixture', future: { zero: 0, absent: null } };

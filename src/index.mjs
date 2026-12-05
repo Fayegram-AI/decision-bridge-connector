@@ -11,3 +11,4 @@ export { createIterableSource, consumeSource } from './sources.mjs';
 export { decisionEvaluator, extractionEvaluator, routedDecisionEvaluator, routedExtractionEvaluator, createCallbackConnector } from './operations.mjs';
 export { ConnectorError, publicError } from './util.mjs';
 export { VERSION, SCHEMA_VERSION } from './contracts.mjs';
+export { createHttpConnector } from './http-connector.mjs';

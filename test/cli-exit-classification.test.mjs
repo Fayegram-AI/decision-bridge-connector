@@ -39,11 +39,13 @@ test('CLI import reports the primary error once when the archive path is missing
     const config = join(directory, 'config.json');
     try {
         await writeFile(config, JSON.stringify({ schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
-            flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } }));
+            evaluators: { e: { type: 'decision', options: { provider: { type: 'jev', apiKey: 'fixture' } } } },
+            flows: { a: { revision: '1', inputs: ['result'], validator: 'v' }, requestOnly: { revision: '1', inputs: ['request'], evaluator: 'e' } } }));
         const args = [fileURLToPath(new URL('../bin/decision-bridge-connectors.mjs', import.meta.url)),
             'import', '--config', config, '--input', join(directory, 'missing.ndjson')];
         for (const [flags, exit, code] of [
             [['--flow', 'missing'], 2, 'CONFIGURATION_ERROR'],
+            [['--flow', 'requestOnly'], 2, 'CONFIGURATION_ERROR'],
             [['--flow', 'a', '--reply', 'final', '--policy', 'missing'], 2, 'CONFIGURATION_ERROR'],
             [['--flow', 'a'], 1, 'UNEXPECTED_ERROR'],
         ]) {

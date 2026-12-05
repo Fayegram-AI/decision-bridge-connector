@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.3
+
+- Export `createHttpConnector` and `HttpConnectorOptions` from the portable SDK
+  for webhook delivery in Node.js, browsers, and Cloudflare Workers. Existing
+  `/node` imports continue to work. Redirects fail without forwarding the
+  payload or automatically retrying the attempt.
+- Reject unsafe webhook idempotency headers and omit invalid header values from
+  configuration errors. Interrupted response capture preserves the acknowledgement
+  and omits incomplete response data. A saved receipt marked
+  `responseUnavailable: true` cannot start a new child flow.
+- Update the Decision Bridge dependency to 0.1.10. Automatic routing for native
+  OpenRouter requests can use the model catalog to check input compatibility.
+  Clairic and Clairic Flash support computed fields, structured rows, and image rotation.
+- Validate Node routing settings at startup. If automatic routing rules out every
+  candidate before calling a selector or provider, the execution records a
+  definite failure and requires no reconciliation.
+- Reject invalid CLI arguments before opening integrations. Return JSON `null`
+  for `status TASK_ID --reply raw` when the task does not exist.
+- Reject imports into flows that do not accept `result` input before reserving
+  a transfer slot or opening the archive.
+
 ## 0.1.2
 
 - Support Clairic Flash and inline PDFs for Cloudflare extraction. Direct Cloudflare
@@ -115,9 +136,6 @@
   to the configured provider so optional OpenRouter fields and Cloudflare requirements
   retain their protocol semantics.
 - Reuse configured native decision precision policies for saved-result admission.
-- Verify explicit paired core/Connector archives in installed consumers.
-- Allow package verification from a clean npm cache, with registry fallback for missing
-  metadata and dependencies. Explicit `--offline` verification uses a prepared cache.
 - Require pinned callable evaluators for request and event admission. Worker dispatch
   requires explicitly registered callable evaluators and connectors. Missing evaluator
   contracts fail before invocation; missing connector contracts hold delivery without
@@ -142,7 +160,6 @@
   durable source aggregation, response chaining, placement, rate, ordering, and dependency controls.
 - Live reload rejects a lower stored-value budget before ingress cutover, preserving access
   to evidence admitted by earlier generations; increases remain supported.
-- Versioned extension registries, conformance helpers, TypeScript declarations, version 3 schemas,
-  installed-package checks, service integration coverage, and independent-process qualification.
+- Versioned extension registries, conformance helpers, TypeScript declarations, and version 3 schemas.
 
 Uses Decision Bridge 0.1.5 through its published public APIs.

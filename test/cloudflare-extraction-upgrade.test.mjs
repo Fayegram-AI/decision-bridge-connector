@@ -78,10 +78,13 @@ test('a configured worker settles old invalid work before dispatch and executes 
     } finally { await runner.close(); }
 });
 
-test('ordinary schema-v3 export from Core 0.1.8 imports and reprocesses with its original model and no inference', async t => {
+test('a Core 0.1.8 extraction archive replays offline with a lower dispatch budget', async t => {
     const calls = t.mock.method(globalThis, 'fetch', () => { throw new Error('Unexpected inference during replay'); });
-    const runner = await createConfiguredRunner(config, { env });
+    const settings = structuredClone(config);
+    settings.evaluators.cf.options.provider.maxRequestBytes = 64;
+    const runner = await createConfiguredRunner(settings, { env });
     try {
+        await assert.rejects(runner.preview({ flow: 'extract', kind: 'request', request: valid.task.request }), { code: 'REQUEST_TOO_LARGE' });
         const imported = await runner.importTask([archive], { flow: 'extract' });
         const completed = await runner.execute(imported.taskId);
         const replay = await runner.reprocess(imported.taskId);
@@ -94,6 +97,52 @@ test('ordinary schema-v3 export from Core 0.1.8 imports and reprocesses with its
             assert.equal(task.result.extraction.answers.name.value, 'Ada');
         }
         assert.equal(calls.mock.callCount(), 0);
+    } finally { await runner.close(); }
+});
+
+test('structured Clairic results survive delivery and policy-only replay', async () => {
+    const request = { state: 'Service: 4', fields: {
+        total: { type: 'compute', decimals: 2 },
+        rows: { type: 'list', items: { type: 'object', properties: { label: { type: 'text' }, amount: { type: 'number' } } } },
+    } };
+    const result = { ...native('clairic'), answers: {
+        total: { type: 'compute', value: 4 },
+        rows: { type: 'list', value: [{ label: 'Service', amount: 4 }], property_spans: [{ label: [0, 7], amount: null }] },
+    } };
+    const deliveries = [];
+    let calls = 0;
+    const runner = createRunner({
+        evaluators: { cf: direct(async (_url, init) => {
+            calls++;
+            assert.deepEqual(JSON.parse(init.body).fields, request.fields);
+            return Response.json({ success: true, result });
+        }) },
+        connectors: { audit: createCallbackConnector(value => {
+            deliveries.push(value);
+            return { status: 'acknowledged' };
+        }) },
+        flows: { extract: { ...flow, inputs: ['request', 'result'], connections: [
+            { id: 'audit', connector: 'audit', when: 'evaluation.succeeded', payload: 'raw-result' },
+        ] } },
+    });
+    try {
+        const input = { flow: 'extract', kind: 'request', request };
+        const preview = await runner.preview(input);
+        assert.equal(preview.inference, false);
+        assert.equal(preview.delivery, false);
+        assert.equal(calls, 0);
+        assert.deepEqual(deliveries, []);
+        const report = await runner.run(input);
+        assert.equal(report.status, 'completed');
+        assert.equal(report.deliveryCounts.acknowledged, 1);
+        assert.deepEqual(deliveries[0].extraction.answers, result.answers);
+        const replay = await runner.reprocess(report.taskId);
+        const completed = await runner.execute(replay.taskId);
+        assert.equal(completed.status, 'completed');
+        const { task } = await runner.store.get(completed.taskId, runner.namespace);
+        assert.deepEqual(task.result.extraction.answers, result.answers);
+        assert.equal(calls, 1);
+        assert.equal(deliveries.length, 1);
     } finally { await runner.close(); }
 });
 

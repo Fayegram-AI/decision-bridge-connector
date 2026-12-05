@@ -2,6 +2,11 @@ import { createRunner, createMemoryStore, createCallbackConnector, consumeSource
 import { createConfiguredRunner, createHost, createService, loadConfig, createIncoming, createSpoolSource, type ConnectorConfiguration, type HttpOptions, type HostedIncomingConnector } from '../src/node/index.mjs';
 import { createPostgresStore } from '../src/storage/postgres.mjs';
 import type { ChainRetry } from '../src/index.mjs';
+import { createHttpConnector, type HttpConnectorOptions } from '@fayegram-ai/decision-bridge-connectors';
+import { createHttpConnector as nodeHttp, type HttpConnectorOptions as NodeHttpOptions } from '@fayegram-ai/decision-bridge-connectors/node';
+const webhook: HttpConnectorOptions & NodeHttpOptions = { url: 'https://example.invalid', captureResponse: true };
+const httpFactories: (typeof createHttpConnector)[] = [nodeHttp, createHttpConnector];
+httpFactories.map(factory => factory(webhook));
 import { createMcpConnector, type McpOptions } from '@fayegram-ai/decision-bridge-connectors/mcp';
 import { attachLiveController } from '../src/integrations/live.mjs';
 import { ConnectorError, decisionEvaluator, publicError, type Evaluator } from '../src/index.mjs';

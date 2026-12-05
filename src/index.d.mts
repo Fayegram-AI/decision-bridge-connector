@@ -5,7 +5,7 @@ export type ReadonlyJsonValue = string | number | boolean | null | readonly Read
 export type { JsonValue } from '@fayegram-ai/decision-bridge';
 export type DeepReadonly<T> = T extends (...args: never[]) => unknown ? T : T extends object ? { readonly [K in keyof T]: DeepReadonly<T[K]> } : T;
 export type Operation = 'decision' | 'extraction' | 'live';
-export const VERSION: '0.1.2';
+export const VERSION: '0.1.3';
 export const SCHEMA_VERSION: 3;
 export interface ErrorDetails extends Readonly<BridgeErrorDetails> {
     readonly stage?: string; readonly ambiguous?: boolean; readonly inputInvalid?: boolean;
@@ -82,6 +82,8 @@ export interface DeliveryContext {
 export interface DownstreamCompletion { readonly status: 'untracked' | 'pending' | 'completed' | 'failed' | 'unknown'; readonly [key: string]: JsonValue; }
 export interface DeliveryReceipt { readonly status: 'acknowledged' | 'submitted' | 'unknown'; readonly receipt?: JsonValue; readonly completion?: DownstreamCompletion; }
 export interface OutgoingConnector { readonly name: string; readonly revision: string; readonly capabilities: ConnectorCapabilities; send(payload: JsonValue, context: DeliveryContext): DeliveryReceipt | Promise<DeliveryReceipt>; close?(): void | Promise<void>; }
+export interface HttpConnectorOptions { name?: string; revision?: string; url: string; headers?: Record<string, string>; fetchImpl?: typeof fetch; timeoutMs?: number; idempotent?: boolean; idempotencyHeader?: string; maxPayloadBytes?: number; maxResponseBytes?: number; captureResponse?: boolean; method?: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; }
+export function createHttpConnector(options: HttpConnectorOptions): OutgoingConnector;
 export function createCallbackConnector(send: OutgoingConnector['send'], options?: { name?: string; revision?: string; idempotent?: boolean; acknowledgement?: 'none' | 'accepted' | 'completed' }): OutgoingConnector;
 export type ChainRetry = { readonly delayMs: number; readonly maxDelayMs: number } & (
     | { readonly maxAttempts: number; readonly timeoutMs?: number }

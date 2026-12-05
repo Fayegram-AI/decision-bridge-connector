@@ -17,16 +17,35 @@ const configuration = { validators: { v: { revision: '1', validate: value => val
 async function listen(server) { server.listen(0, '127.0.0.1'); await once(server, 'listening'); return server; }
 async function close(server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 
+function chainedRunner(store, sink) {
+    return createRunner({ store, validators: configuration.validators, connectors: { sink },
+        evaluators: { e: { revision: '1', execute: value => value } },
+        flows: { a: { ...configuration.flows.a, connections: [{ id: 'next', connector: 'sink', when: 'always',
+            payload: 'raw-result', nextFlow: 'child', chainRetry: { maxAttempts: 1, delayMs: 1, maxDelayMs: 1 } }] },
+        child: { revision: '1', inputs: ['event'], evaluator: 'e', template: { $path: '$' } } } });
+}
+
+test('a saved unavailable response never admits a child, even when partial data remains', async () => {
+    const store = createSQLiteStore(':memory:');
+    const sink = createCallbackConnector(() => ({ status: 'acknowledged',
+        receipt: { httpStatus: 200, response: 42, responseUnavailable: true } }));
+    const runner = chainedRunner(store, sink);
+    try {
+        const task = await runner.run({ flow: 'a', kind: 'result', result: 1 }, { waitFor: 'settled' });
+        const { jobs } = await store.get(task.taskId, runner.namespace);
+        assert.equal(jobs.find(job => job.kind === 'delivery').state, 'acknowledged');
+        const chain = jobs.find(job => job.kind === 'chain');
+        assert.equal(chain.childTaskId, undefined);
+        assert.equal(chain.error?.code, 'RESPONSE_UNAVAILABLE');
+    } finally { await runner.close(); await store.close(); }
+});
+
 test('HTTP chaining preserves boundary JSON through storage and treats over-depth JSON as unavailable', async () => {
     let response;
     const store = createSQLiteStore(':memory:');
     const sink = createHttpConnector({ url: 'http://127.0.0.1/', captureResponse: true,
         fetchImpl: async () => new Response(response, { headers: { 'content-type': 'application/json' } }) });
-    const runner = createRunner({ store, validators: configuration.validators, connectors: { sink },
-        evaluators: { e: { revision: '1', execute: value => value } },
-        flows: { a: { ...configuration.flows.a, connections: [{ id: 'next', connector: 'sink', when: 'always',
-            payload: 'raw-result', nextFlow: 'child', chainRetry: { maxAttempts: 1, delayMs: 1, maxDelayMs: 1 } }] },
-        child: { revision: '1', inputs: ['event'], evaluator: 'e', template: { $path: '$' } } } });
+    const runner = chainedRunner(store, sink);
     try {
         for (const depth of [99, 100, 101]) {
             const value = nested(depth);
