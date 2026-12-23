@@ -1,5 +1,4 @@
 import { assert, bounded, freeze, isRecord, snapshot } from '../util.mjs';
-import { captureEvaluationResolution } from './input-capture.mjs';
 import { LIMITS } from './flows.mjs';
 import { registeredEntry } from './registry.mjs';
 import { captureAggregateEvent } from './aggregation-values.mjs';
@@ -18,11 +17,10 @@ export function validateSavedValue(task, value, validator, evaluator, signal) {
 }
 
 /** Resolve an uncertain evaluation using operator evidence, without invoking a provider. */
-export async function validateResolution(record, resolution, options, { maxBytes = LIMITS.maxBytes, signal } = {}) {
+export async function validateResolution(record, value, options, { maxBytes = LIMITS.maxBytes, signal } = {}) {
     assert(record?.task, 'Execution not found.', 'NOT_FOUND');
     assert(record.jobs.some(job => job.kind === 'evaluation' && job.state === 'unknown'),
         'Evaluation is not awaiting reconciliation.', 'CONFLICT');
-    const value = captureEvaluationResolution(resolution, maxBytes);
     if (value.status === 'failed') return value;
     const { task } = record;
     const validator = registeredEntry(options.validators, task.plan.validator);

@@ -4,7 +4,7 @@ import { validateResult } from '@fayegram-ai/decision-bridge';
 import { applyPolicy, validatePolicy } from '../src/policy.mjs';
 
 const result = answers => ({ model: 'fixture', answers, usage: { input_tokens: null, output_tokens: null },
-  meta: { providerKind: 'decision', probabilitySource: 'native', bridgeVersion: '0.1.5', schemaVersion: 1 } });
+  meta: { providerKind: 'decision', probabilitySource: 'native' } });
 const choice = (selected = 'action', probability = 0.9) => ({ type: 'choice', choice: selected,
   probabilities: selected === 'action' ? { action: probability, unknown: 1 - probability }
     : { action: 1 - probability, unknown: probability }, confidence: 0.1 });

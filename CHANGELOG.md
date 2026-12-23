@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.4
+
+Configuration, stores, reports, process envelopes and transfers use
+[schema 4](docs/DATA.md#schema-boundary). Workers sharing a namespace require
+[matching flow revisions](docs/NODE.md#workers-in-a-shared-namespace).
+
+- Spool recovery scans claim directories under `.processing`.
+- Custom stores must support [recovery queries and claim release](docs/INTEGRATIONS.md#store-extension-contracts).
+- Built-in evaluators use Decision Bridge 0.1.11.
+- Node configuration requires an explicit provider type for decision and
+  extraction evaluators and concrete routes. Each runner uses its own
+  environment for credentials and model fallback permission.
+- Bind a direct evaluator to a model with `options.provider.model` or a
+  concrete route with `route.model`.
+- Worker revisions include model bindings, automatic routing rules and OpenRouter
+  provider preferences. A change to these settings can prevent a worker from
+  claiming previously queued jobs.
+- Built-in decision and extraction adapters require `meta.modelOrigin` and
+  `meta.resolvedModel` when validating saved results. They check model identities
+  against the original request and destination binding.
+
 ## 0.1.3
 
 - Export `createHttpConnector` and `HttpConnectorOptions` from the portable SDK

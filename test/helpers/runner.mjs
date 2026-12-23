@@ -9,7 +9,12 @@ export function createRunner(options) {
 }
 export async function createConfiguredRunner(...args) { return inspectFixture(await configured(...args)); }
 function inspectFixture(runner) {
-    const details = async value => value?.taskId ? reportDetails(await runner.store.get(value.taskId, runner.namespace)) : value;
+    const details = async value => {
+        if (!value?.taskId) return value;
+        const record = reportDetails(await runner.store.get(value.taskId, runner.namespace));
+        if (!record) return null;
+        return { ...value, ...record, evaluation: { ...value.evaluation, ...record.evaluation } };
+    };
     const result = { ...runner };
     for (const method of ['submit', 'run', 'execute', 'get', 'retryDelivery', 'resolveDelivery', 'resolveEvaluation', 'recordCompletion',
         'cancel', 'reprocess', 'redeliver', 'reevaluate', 'importTask']) result[method] = async (...args) => details(await runner[method](...args));

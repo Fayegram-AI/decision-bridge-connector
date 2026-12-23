@@ -70,7 +70,7 @@ test('host shutdown bounds an incoming iterator that ignores cancellation', asyn
 
 test('reload retains old revision workers while new requests use new contracts', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-reload-'));
-    const configuration = revision => ({ schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const configuration = revision => ({ schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision, inputs: ['result'], validator: 'v' } } });
     const service = await createService(configuration('1'), { baseDir: directory, pollMs: 10 });

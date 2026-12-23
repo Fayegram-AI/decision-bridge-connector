@@ -1,5 +1,5 @@
 {
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "store": { "type": "sqlite", "options": { "path": "./mcp.sqlite" } },
     "validators": { "evidence": { "type": "schema", "options": { "schema": { "type": "object" } } } },
     "flows": { "evidence": { "revision": "1", "inputs": ["result"], "validator": "evidence" } },

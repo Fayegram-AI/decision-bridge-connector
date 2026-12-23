@@ -32,25 +32,36 @@ const media = resolution => [{ type: 'document', url: 'https://example.invalid/r
     { type: 'audio', url: 'https://example.invalid/audio.ogg', mimeType: 'audio/ogg' },
     { type: 'video', url: 'https://example.invalid/video.mp4', mimeType: 'video/mp4', ...(resolution ? { resolution: 'high' } : {}) },
     { type: 'image', url: 'https://example.invalid/photo.jpg', mimeType: 'image/jpeg', ...(resolution ? { resolution: 'ultra_high' } : {}) }];
+const pages = { startPage: 2, endPage: 4, contentLayers: ['page_image', 'page_text'] };
+const document = { ...media(false)[0], resolution: 'medium', pageOptions: pages };
 
-test('configured Gemini preserves media schemas, native values, saved validation and schema-3 transfer', async t => {
+test('configured Gemini preserves media schemas, native values, saved validation and schema-4 transfer', async t => {
     let calls = 0; const wires = [];
     t.mock.method(globalThis, 'fetch', async (url, init) => {
         assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/decisions');
         assert.equal(new Headers(init.headers).get('x-goog-api-key'), 'fixture-gemini');
-        calls++; const wire = JSON.parse(init.body); wires.push(wire); return Response.json(nativeResponse(wire));
+        calls++; const wire = JSON.parse(init.body); wires.push(wire);
+        return Response.json({ ...nativeResponse(wire), model: 'models/' + wire.model });
     });
     const example = JSON.parse(await readFile(new URL('../examples/gemini.config.json', import.meta.url), 'utf8'));
     const runner = await createConfiguredRunner({ ...example, store: { type: 'sqlite', options: { path: ':memory:' } } },
     { env: { DECISION_BRIDGE_GEMINI_API_KEY: 'fixture-gemini' } });
     try {
-        for (const resolution of [false, true]) {
-            const request = { input: media(resolution), questions };
+        for (const [kind, schema, input, model] of [
+            ['request', 7, media(false)], ['event', 8, media(true), 'gemini-decision-1'], ['event', 9, [document]],
+        ]) {
+            const request = { input, questions, ...(model ? { model } : {}) };
             await runner.preview({ flow: 'review', kind: 'request', request });
-            const first = await runner.run({ flow: 'review', kind: resolution ? 'event' : 'request', [resolution ? 'event' : 'request']: request });
+            const first = await runner.run({ flow: 'review', kind, [kind]: request });
+            assert.equal(first.status, 'completed', JSON.stringify(first.errors));
             const result = first.evaluation.result;
-            assert.equal(first.schemaVersion, 3); assert.equal(result.meta.schemaVersion, resolution ? 8 : 7);
-            assert.equal(result.meta.provider, 'gemini-decisions'); assert.equal(result.meta.requestedModel, 'gemini-decision-1');
+            const expected = model ?? 'gemini-decision-2';
+            assert.equal(first.schemaVersion, 4); assert.equal(result.meta.schemaVersion, schema);
+            assert.equal(result.meta.provider, 'gemini-decisions'); assert.equal(result.meta.requestedModel, expected);
+            assert.equal(result.meta.modelOrigin, model ? 'request' : 'default');
+            assert.equal(result.meta.resolvedModel, expected);
+            assert.equal(result.meta.reportedModel, 'models/' + expected);
+            assert.equal(result.meta.modelSource, 'requested');
             assert.equal(result.meta.probabilitySource, 'native'); assert.equal(result.meta.confidenceSource, 'native');
             assert.equal(result.answers.ready.noul, probability); assert.equal(result.answers.action.choice, true);
             assert.equal(result.answers.action.probabilities[0].probability, probability);
@@ -60,18 +71,27 @@ test('configured Gemini preserves media schemas, native values, saved validation
             assert.equal(result.meta.geminiDecisions.answers.ready.confidence, probability);
             const saved = await runner.run({ flow: 'review', kind: 'result', result, validation: { request } });
             assert.equal(saved.status, 'completed');
+            const altered = structuredClone(result);
+            altered.meta.reportedModel = altered.meta.geminiDecisions.reportedModel =
+                model ? 'models/gemini-decision-2' : 'models/gemini-decision-1';
+            await assert.rejects(runner.submit({ flow: 'review', kind: 'result', result: altered, validation: { request } }),
+                { code: 'INVALID_SAVED_OUTPUT' });
             const reprocessed = await runner.reprocess(first.taskId); assert.equal((await runner.execute(reprocessed.taskId)).status, 'completed');
             const exported = []; for await (const chunk of runner.exportTask(first.taskId)) exported.push(chunk);
-            assert.equal(JSON.parse(new TextDecoder().decode(exported[0])).schemaVersion, 3);
+            assert.equal(JSON.parse(new TextDecoder().decode(exported[0])).schemaVersion, 4);
             const imported = await runner.importTask(exported, { flow: 'review' });
-            assert.equal((await runner.execute(imported.taskId)).evaluation.result.meta.schemaVersion, resolution ? 8 : 7);
+            assert.deepEqual((await runner.execute(imported.taskId)).evaluation.result, result);
         }
-        assert.equal(calls, 2);
+        assert.equal(calls, 3);
         assert.equal(wires[0].input[0].uri, media(false)[0].url); assert.equal(wires[0].input[0].mime_type, 'application/pdf');
         assert.equal(wires[1].input[2].resolution, 'high'); assert.equal(wires[1].input[3].resolution, 'ultra_high');
+        assert.equal(wires[2].input[0].resolution, 'medium');
+        assert.deepEqual(wires[2].input[0].processing.page_options, { start_page: 2, end_page: 4, content_layers: pages.contentLayers });
+        await assert.rejects(runner.submit({ flow: 'review', kind: 'request', request: {
+            input: [{ ...document, pageOptions: { startPage: 4, endPage: 3 } }], questions } }));
         await assert.rejects(runner.submit({ flow: 'review', kind: 'request', request: {
             input: [{ type: 'image', url: 'https://example.invalid/image.jpg' }], questions } }));
-        assert.equal(calls, 2);
+        assert.equal(calls, 3);
         const saved = await runner.store.get((await runner.list()).items[0].taskId, runner.namespace);
         assert.equal(JSON.stringify(saved).includes('fixture-gemini'), false);
     } finally { await runner.close(); }
@@ -80,7 +100,7 @@ test('configured Gemini preserves media schemas, native values, saved validation
 test('Gemini routing uses the existing public provider selection contract', async t => {
     let calls = 0;
     t.mock.method(globalThis, 'fetch', async (_url, init) => { calls++; return Response.json(nativeResponse(JSON.parse(init.body))); });
-    const runner = await createConfiguredRunner({ schemaVersion: 3,
+    const runner = await createConfiguredRunner({ schemaVersion: 4,
         evaluators: { routed: { type: 'routing', options: { routing: { defaultRoute: 'gemini',
             routes: { gemini: { config: { type: 'gemini-decisions', apiKey: 'fixture' } } } } } } },
         flows: { a: { revision: '1', inputs: ['request'], evaluator: 'routed' } } });
@@ -104,7 +124,7 @@ test('Gemini replays a request at the Connector node limit without enlarging its
     const runner = createRunner({ store, evaluators: { gemini: evaluator }, flows: { a: { revision: '1', inputs: ['request', 'result'], evaluator: 'gemini' } } });
     try {
         // These six structural nodes plus the state entries reach exactly 500,000 nodes.
-        // Core adds the resolved model to its own immutable validation result.
+        // Decision Bridge adds the resolved model to its immutable validation result.
         const request = { state: Array(499994).fill(0), questions: { ready: questions.ready } };
         const result = await runner.run({ flow: 'a', kind: 'request', request }); assert.equal(result.status, 'completed');
         assert.equal(result.evaluation.result.meta.schemaVersion, 1);
@@ -136,11 +156,12 @@ test('CLI JSONL batch admits common Gemini requests with independent media versi
         example.evaluators.gemini.options.provider.apiKey = 'fixture';
         const filename = join(directory, 'config.json'); await writeFile(filename, JSON.stringify(example));
         const plain = JSON.parse(await readFile(new URL('../examples/gemini-task.json', import.meta.url), 'utf8'));
-        const lines = [plain, { flow: 'review', kind: 'request', request: { input: media(true), questions } }];
+        const lines = [plain, { flow: 'review', kind: 'request', request: { input: media(true), questions } },
+            { flow: 'review', kind: 'request', request: { input: [document], questions } }];
         const exit = await main(['batch', '--config', filename], { stdin: Readable.from(lines.map(value => JSON.stringify(value) + '\n')),
             stdout: capture(value => { output += value; }), stderr: capture(value => { errors += value; }) });
-        assert.equal(exit, 0, errors); assert.equal(errors, ''); assert.equal(calls, 2);
+        assert.equal(exit, 0, errors); assert.equal(errors, ''); assert.equal(calls, lines.length);
         const results = output.trim().split('\n').map(line => JSON.parse(line));
-        assert.deepEqual(results.map(item => [item.line, item.ok, item.value.status]), [[1, true, 'completed'], [2, true, 'completed']]);
+        assert.deepEqual(results.map(item => [item.line, item.ok, item.value.status]), lines.map((_, i) => [i + 1, true, 'completed']));
     } finally { await rm(directory, { recursive: true, force: true }); }
 });

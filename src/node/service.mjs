@@ -83,7 +83,7 @@ export async function createService(configuration, { baseDir, env, signal, maxGe
                     next = await createConfiguredRunner(config, { baseDir, env, [EXTENSION_LOADER]: extensions });
                     assert(next.namespace === current.runner.namespace, 'Reload cannot change the namespace.');
                     assert(configuredStorageIdentity(next) === configuredStorageIdentity(current.runner), 'Reload cannot change resolved storage configuration or its factory.');
-                    assert(next.capabilities.durable, 'Reload requires shared durable storage.');
+                    assert(next.capabilities.durable === true, 'Reload requires shared durable storage.');
                     // A replacement must still hydrate evidence admitted by prior generations.
                     assert(next.store.limits.maxBytes >= current.runner.store.limits.maxBytes,
                         'Reload cannot lower maxBytes while retaining existing execution data.');

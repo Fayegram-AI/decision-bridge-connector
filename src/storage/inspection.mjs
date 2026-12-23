@@ -1,3 +1,4 @@
+import { assertTaskSchema, checkedLease, SCHEMA_VERSION } from '../contracts.mjs';
 import { referenceNode } from './data-ref.mjs';
 import { assert, freeze, id, fingerprint } from '../util.mjs';
 import { CHUNK_BYTES } from './values.mjs';
@@ -26,6 +27,7 @@ export function createInspection(data, limits) {
         if (renew) await tx.lock(key(namespace, 'transfers'));
         const saved = await tx.get('owners', snapshotId, true);
         assert(saved?.namespace === namespace && saved.kind === 'snapshot', 'Snapshot not found.', 'NOT_FOUND');
+        checkedLease(saved);
         assert(saved.expiresAt > Date.now(), 'Snapshot expired.', 'TRANSFER_EXPIRED');
         if (renew) { saved.expiresAt = Date.now() + limits.transferIdleMs; await tx.put('owners', saved); }
         return saved;
@@ -37,14 +39,16 @@ export function createInspection(data, limits) {
                 'Transfer capacity reached.', 'RESOURCE_LIMIT');
             const task = prepared?.task ?? await tx.get('tasks', taskId, true, namespace);
             assert(task?.namespace === namespace, 'Execution not found.', 'NOT_FOUND');
+            assertTaskSchema(task);
             const jobs = prepared?.jobs ?? await tx.find('jobs', { namespace, taskId }, { limit: 512 });
             const snapshotId = id('snapshot'); const expiresAt = Date.now() + limits.transferIdleMs;
-            await tx.insert('owners', { id: snapshotId, namespace, kind: 'snapshot', taskId, flow: task.flow, expiresAt, catalogued: false });
+            await tx.insert('owners', { id: snapshotId, namespace, kind: 'snapshot', taskId, flow: task.flow,
+                schemaVersion: SCHEMA_VERSION, expiresAt, catalogued: false });
             let ordinal = 0;
             for (const [kind, row] of [['task', task], ...jobs.sort((a, b) => a.id.localeCompare(b.id)).map(job => ['job', job])]) {
                 await tx.insert('records', { id: key(snapshotId, ordinal), namespace, ownerId: snapshotId, ordinal: ordinal++, kind, record: row });
             }
-            return freeze({ id: snapshotId, taskId, flow: task.flow, expiresAt, schemaVersion: 3 });
+            return freeze({ id: snapshotId, taskId, flow: task.flow, expiresAt, schemaVersion: SCHEMA_VERSION });
         });
     }
     // Expand only generated index values; application JSON remains opaque and unread.
@@ -141,7 +145,7 @@ export function createInspection(data, limits) {
     async function describe(namespace, snapshotId) {
         return data.transaction(async tx => {
             const saved = await owner(tx, namespace, snapshotId, false);
-            return { id: saved.id, taskId: saved.taskId, flow: saved.flow, expiresAt: saved.expiresAt, schemaVersion: 3 };
+            return { id: saved.id, taskId: saved.taskId, flow: saved.flow, expiresAt: saved.expiresAt, schemaVersion: saved.schemaVersion };
         });
     }
     async function record(namespace, snapshotId, { metadata = false } = {}) {

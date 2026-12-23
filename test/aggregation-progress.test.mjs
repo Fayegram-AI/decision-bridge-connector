@@ -15,6 +15,19 @@ const configuration = (store, validate = value => value) => ({ store, namespace:
 const rule = { id: 'pair', revision: '1', sources: ['one', 'two'], windowMs: 60000, incomplete: 'emit', flow: 'a' };
 const reject = () => { throw new ConnectorError('INVALID_RESULT', 'Rejected group.'); };
 
+test('a group without event history cannot infer duplicates or emit on expiry', async () => {
+    const store = createMemoryStore(); const runner = createRunner(configuration(store));
+    const aggregate = createDurableAggregator({ runner, rule });
+    const event = { source: 'one', eventId: 'first', correlationKey: 'case', event: 42 };
+    try {
+        const { key } = await aggregate.add(event);
+        await store.aggregate(runner.namespace, key, ({ seen, ...current }) => ({ ...current, expiresAt: 0 }));
+        await assert.rejects(aggregate.add(event), { code: 'INVALID_RECORD' });
+        await assert.rejects(aggregate.flush(), { code: 'INVALID_RECORD' });
+        assert.deepEqual((await runner.list()).items, []);
+    } finally { await runner.close(); await store.close(); }
+});
+
 for (const [name, factory] of stores) {
     test(`${name}: a complete group retries admission before its original window expires`, async () => {
         const store = await factory(); let blocked = true;
@@ -36,19 +49,19 @@ for (const [name, factory] of stores) {
         const store = await factory(); const namespace = `aggregate-merge-${crypto.randomUUID()}`;
         try {
             const saved = (id, patch = {}) => ({ aggregateId: id, runtimeRevision: 'r', state: 'complete', emitted: false,
-                expiresAt: Date.now() + 3600000, ...patch });
-            // Closed legacy groups retain a future expiry; an overlap is eligible in both queries.
+                expiresAt: 0, ...patch });
             await store.aggregate(namespace, '!overlap', () => saved('!overlap', { expiresAt: 0 }));
             for (let i = 0; i < 100; i++) await store.aggregate(namespace, `closed-${String(i).padStart(3, '0')}`, () => saved(`closed-${i}`));
             await store.aggregate(namespace, 'z-due', () => saved('due', { state: 'pending', expiresAt: 0 }));
-            await store.aggregate(namespace, '!not-due', () => saved('pending', { state: 'pending' }));
+            await store.aggregate(namespace, '!not-due', () => saved('pending', { state: 'pending', expiresAt: Date.now() + 3600000 }));
+            await store.aggregate(namespace, '!future', () => saved('future', { expiresAt: Date.now() + 3600000 }));
             await store.aggregate(namespace, '!emitted', () => saved('emitted', { emitted: true }));
             await store.aggregate(namespace, '!other', () => saved('other', { runtimeRevision: 'other' }));
             const first = await store.dueAggregates(namespace, 'r'); const second = await store.dueAggregates(namespace, 'r');
             assert.equal(first.length, 100); assert.equal(second.length, 2);
             const ids = [...first, ...second].map(row => row.aggregateId);
             assert.equal(new Set(ids).size, 102); assert(ids.includes('!overlap')); assert(ids.includes('due'));
-            for (const id of ['pending', 'emitted', 'other']) assert(!ids.includes(id));
+            for (const id of ['pending', 'emitted', 'other', 'future']) assert(!ids.includes(id));
             assert.equal((await store.dueAggregates(namespace, 'r'))[0].aggregateId, first[0].aggregateId);
         } finally { await store.close(); }
     });
@@ -118,7 +131,7 @@ test('aggregation scans preserve repository collation across two full candidate 
         for (let i = 0; i < 100; i++) {
             const suffix = String(i).padStart(3, '0');
             await store.aggregate('collation', `a${suffix}`, () => ({ aggregateId: `a${suffix}`, runtimeRevision: 'r',
-                state: 'complete', emitted: false, expiresAt: Date.now() + 3600000 }));
+                state: 'complete', emitted: false, expiresAt: 0 }));
             await store.aggregate('collation', `Z${suffix}`, () => ({ aggregateId: `Z${suffix}`, runtimeRevision: 'r',
                 state: 'pending', emitted: false, expiresAt: 0 }));
         }

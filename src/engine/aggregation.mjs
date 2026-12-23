@@ -1,4 +1,5 @@
-import { assert, fingerprint, freeze, id, identifier, keysOnly, snapshot } from '../util.mjs';
+import { assertRunnerSchema } from '../contracts.mjs';
+import { assert, fingerprint, freeze, id, identifier, isRecord, keysOnly, snapshot } from '../util.mjs';
 import { ADMISSION_OWNER } from './admission-owner.mjs';
 import { ADMISSION_LIFETIME } from './admission-lifetime.mjs';
 import { AGGREGATE_EVENT, captureAggregateEvent, captureAggregateMembers } from './aggregation-values.mjs';
@@ -7,10 +8,20 @@ const hasEvent = (events, source) => Object.hasOwn(events, source);
 // Internal host preflight metadata; custom aggregators need no additional methods.
 export const AGGREGATION_RULE = Symbol('aggregation-rule');
 export const AGGREGATION_GENERATION = Symbol('aggregation-generation');
-const seen = (group, source, eventId) => (hasEvent(group.seen ?? {}, source) && group.seen[source].includes(eventId)) || (hasEvent(group.events, source) && group.events[source].eventId === eventId);
+
+/** A member alone cannot identify events that it replaced. */
+function requireHistory(group) {
+    assert(isRecord(group.events) && isRecord(group.seen) &&
+        Object.keys(group.seen).length === Object.keys(group.events).length &&
+        Object.entries(group.events).every(([source, member]) => isRecord(member) && hasEvent(group.seen, source) &&
+            Array.isArray(group.seen[source]) && group.seen[source].at(-1) === member.eventId),
+        'Invalid aggregation event history.', 'INVALID_RECORD');
+}
+const seen = (group, source, eventId) => hasEvent(group.seen, source) && group.seen[source].includes(eventId);
 
 /** Processing-time fan-in retains groups and emission identities in the task store. */
 export function createDurableAggregator({ runner, rule }) {
+    assertRunnerSchema(runner);
     rule = snapshot(rule);
     keysOnly(rule, ['id', 'revision', 'sources', 'windowMs', 'flow', 'late', 'duplicate', 'incomplete', 'dedupeMs', 'maxGroups'], 'Durable aggregation rule');
     assert(rule.id && rule.revision && Array.isArray(rule.sources) && rule.sources.length && rule.windowMs > 0 && rule.flow, 'Incomplete aggregation rule.');
@@ -52,6 +63,7 @@ export function createDurableAggregator({ runner, rule }) {
                 if (!current || (current.emitted || current.state === 'discarded') && Date.now() >= current.expiresAt) { initialized = true; current = {
                     key, aggregateId: id('aggregate'), ruleId: rule.id, ruleRevision: rule.revision, revision: flowRevision, runtimeRevision, correlationKey,
                     state: 'pending', createdAt: Date.now(), expiresAt: Date.now() + rule.windowMs, events: {}, seen: {}, emitted: false }; }
+                requireHistory(current);
                 if (current.state !== 'pending') {
                     assert(seen(current, source, eventId), 'Aggregation window is closed.', 'LATE_EVENT');
                     return current;
@@ -65,14 +77,17 @@ export function createDurableAggregator({ runner, rule }) {
                     assert(rule.duplicate === 'replace', 'Aggregation member already supplied evidence.', 'DUPLICATE_MEMBER');
                 }
                 const events = captureAggregateMembers({ ...current.events, [source]: { eventId, event } }, store.limits.maxBytes);
-                const history = { ...current.seen, [source]: [...(hasEvent(current.seen ?? {}, source) ? current.seen[source] : []), eventId] };
+                const history = { ...current.seen, [source]: [...(hasEvent(current.seen, source) ? current.seen[source] : []), eventId] };
                 const complete = rule.sources.every(name => hasEvent(events, name));
                 // Reserve space for the generated envelope before retaining a member.
                 captureAggregateEvent(envelope({ ...current, events }, !complete && rule.incomplete === 'emit' ? 'incomplete' : 'complete'), store.limits.maxBytes);
-                return { ...current, events, seen: snapshot(history, { maxBytes: store.limits.maxBytes }), ...(complete ? { state: 'complete', closedAt: Date.now() } : {}) };
+                // A completed group is due immediately until its admission succeeds.
+                const closedAt = Date.now();
+                return { ...current, events, seen: snapshot(history, { maxBytes: store.limits.maxBytes }),
+                    ...(complete ? { state: 'complete', closedAt, expiresAt: closedAt } : {}) };
             }, rule.maxGroups ?? 1000);
             const result = await emit(group);
-            assert(group.state === 'pending' || seen(group, source, eventId) || hasEvent(group.events, source) && rule.duplicate === 'ignore',
+            assert(group.state === 'pending' || seen(group, source, eventId),
                 'Aggregation window is closed.', 'LATE_EVENT');
             return result;
         },
@@ -85,6 +100,7 @@ export function createDurableAggregator({ runner, rule }) {
                     const closed = await store.aggregate(namespace, group.key, current => {
                         if (!current || current.aggregateId !== group.aggregateId || current.emitted || current.state === 'discarded' ||
                             current.state === 'pending' && current.expiresAt > Date.now()) return null;
+                        requireHistory(current);
                         return current.state === 'pending'
                             ? { ...current, state: rule.incomplete === 'emit' ? 'incomplete' : 'discarded', closedAt: Date.now(),
                                 ...(rule.incomplete === 'emit' ? {} : { expiresAt: Date.now() + (rule.dedupeMs ?? 86400000) }) } : current;

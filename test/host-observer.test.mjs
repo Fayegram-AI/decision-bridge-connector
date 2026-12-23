@@ -1,3 +1,4 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -9,7 +10,7 @@ test('rejected async host error observers cannot terminate the worker process', 
         import { createHost } from ${JSON.stringify(hostModule)};
         import { setTimeout as sleep } from 'node:timers/promises';
         let ticks = 0;
-        const runner = { ready: Promise.resolve({}), async recover() {}, async maintain() {}, async close() {},
+        const runner = { ...${JSON.stringify(runnerSchema)}, ready: Promise.resolve({}), async recover() {}, async maintain() {}, async close() {},
             async inspect() { return { ticks }; }, async tick() { if (++ticks < 3) throw new Error('Recoverable worker error'); } };
         const host = await createHost({ runner, pollMs: 1, onError: async () => { throw new Error('Observer failed'); } });
         try { while (ticks < 3) await sleep(5); console.log(JSON.stringify(await host.health())); }

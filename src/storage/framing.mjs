@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from '../contracts.mjs';
 import { referenceNode } from './data-ref.mjs';
 import { assert, bounded, snapshot, stableStringify, validateSignal, abortError } from '../util.mjs';
 import { digest } from './values.mjs';
@@ -84,7 +85,7 @@ export function frameShape(value) {
     };
     assert(typeof value.type === 'string' && Object.hasOwn(fields, value.type) && Object.keys(value).length === fields[value.type].length &&
         fields[value.type].every(name => Object.hasOwn(value, name)), 'Invalid transfer frame fields.', 'INVALID_TRANSFER');
-    if (value.type === 'header') assert(value.seq === 0 && value.kind === 'execution-export' && value.schemaVersion === 3, 'Unsupported transfer schema.', 'UNSUPPORTED_SCHEMA');
+    if (value.type === 'header') assert(value.seq === 0 && value.kind === 'execution-export' && value.schemaVersion === SCHEMA_VERSION, 'Unsupported transfer schema.', 'UNSUPPORTED_SCHEMA');
     if (['record', 'chunk'].includes(value.type)) assert(Number.isSafeInteger(value.index) && value.index >= 0 && typeof value.data === 'string', 'Invalid data frame.', 'INVALID_TRANSFER');
     if (value.type === 'record') assert(['task', 'job'].includes(value.entity) && typeof value.recordId === 'string' && value.recordId.length > 0 &&
         value.recordId.length <= 256 && typeof value.final === 'boolean', 'Invalid metadata frame.', 'INVALID_TRANSFER');

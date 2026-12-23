@@ -1,8 +1,9 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attachLiveController, createLiveSource } from '../src/integrations/live.mjs';
 
-const runner = { ready: Promise.resolve({ a: { inputs: ['result'] } }), run() {} };
+const runner = { ...runnerSchema, ready: Promise.resolve({ a: { inputs: ['result'] } }), run() {} };
 const controller = () => ({ subscribe: () => () => {}, dispose() {} });
 
 test('Live disposes a connection when its deadline expires during ownership handoff', async () => {

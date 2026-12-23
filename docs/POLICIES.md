@@ -8,36 +8,39 @@ and policies before admission, then each execution snapshots its configuration.
 ## Request templates and projections
 
 `mapRequest(event, template)` maps an external event into a request. A template has
-an optional `id`, a required printable `revision`, and a `request` projection:
+an optional `id`, a required printable `revision`, and a `request` projection.
 
 ```js
+import { mapRequest } from '@fayegram-ai/decision-bridge-connectors';
+
 const template = {
-  id: 'failure-triage',
-  revision: '1',
-  request: {
-    state: { log: { $path: 'detail.log' } },
-    questions: {
-      $literal: {
-        route: {
-          type: 'choice',
-          instructions: 'Classify the failure using only the evidence.',
-          criteria: {
-            dependency: 'A required dependency is missing.',
-            assertion: 'An assertion failed.',
-            unknown: 'The evidence does not establish a category.',
-          },
+    id: 'failure-triage',
+    revision: '1',
+    request: {
+        state: { log: { $path: 'detail.log' } },
+        questions: {
+            $literal: {
+                route: {
+                    type: 'choice',
+                    instructions: 'Classify the failure using only the evidence.',
+                    criteria: {
+                        dependency: 'A required dependency is missing.',
+                        assertion: 'An assertion failed.',
+                        unknown: 'The evidence does not establish a category.',
+                    },
+                },
+            },
         },
-      },
     },
-  },
 };
+
+const request = mapRequest({ detail: { log: 'Dependency missing.' } }, template);
 ```
 
-The standalone `mapRequest` helper requires the projected request to be an object. The selected evaluator
-then performs operation-specific request and capability validation. Mapping itself
-does not select a model, invent missing questions, or contact a provider. Keep task
-IDs, correlation, source identities, and template revisions outside the strict
-Decision Bridge request.
+`mapRequest` returns a request object without calling a provider. Include every
+required question in the projection. The selected evaluator checks the request
+against the provider's capabilities. Keep task IDs, correlation, source identities
+and template revisions outside the Decision Bridge request.
 
 For a flow, set `template` to the request projection itself, such as the `request`
 member of the standalone template above. A flow projection can produce any JSON
@@ -64,26 +67,17 @@ payload, so a `raw-result` connection uses `answers.route.choice`, while a
 `final-decision-with-result` connection uses `result.answers.route.choice`.
 
 Outgoing payload selection is independent of SDK report formatting. A connection
-with `payload: 'report'` receives `{ taskId, evaluationId, policies, errors, result }`;
-it is a planning payload that can contain application data. It is subject to the
-outgoing value limit and any configured projection/transforms. SDK summaries and
-`includeData` options are described under [inspection](DATA.md#summaries-and-data-parts).
+with `payload: 'report'` receives `{ taskId, evaluationId, policies, errors, result }`.
+The payload can contain application data. The outgoing value limit, projections
+and transforms apply to it. See [inspection](DATA.md#summaries-and-data-parts)
+for SDK summaries and `includeData` options.
 
 ## Application decisions
 
 `applyPolicy(result, policy, { operation = 'decision', correlation, questionRevision })`
-consumes a result already validated by the operation's evaluator and returns an
-immutable policy record:
-
-```js
-{
-  status: 'accepted', // alternatively 'review' or 'abstained'
-  policyId: 'failure-triage',
-  policyRevision: '1',
-  outcome: { route: 'dependency' },
-  reasons: [/* evaluated predicates and the selected rule */],
-}
-```
+returns an immutable decision. Supply a result checked by your evaluator or
+saved-result validator. The decision records the policy revision, status and
+`reasons` for that status.
 
 A policy has a required `revision`, optional `id`, optional `abstain`, `review`,
 and `accept` conditions, optional `otherwise`, and optional `outcome` projection.
@@ -97,36 +91,50 @@ every decision disposition. The runner supplies the admitted `correlationId` as
 `correlation` and the explicit `questionRevision`. Flow defaults, locks, and override
 permissions govern these fields. They remain outside the bridge request.
 
+This example uses a synthetic answer to the `route` question above. It shows
+only the fields the policy reads.
+
 ```js
+import { applyPolicy } from '@fayegram-ai/decision-bridge-connectors';
+
 const policy = {
-  id: 'failure-triage',
-  revision: '1',
-  abstain: { question: 'route', type: 'choice', value: 'unknown' },
-  accept: {
-    question: 'route', type: 'choice',
-    minProbability: 0.90, minMargin: 0.20,
-    abstainOptions: ['unknown'],
-  },
-  otherwise: 'review',
-  outcome: { route: { $path: 'answers.route.choice' } },
+    id: 'failure-triage',
+    revision: '1',
+    abstain: { question: 'route', type: 'choice', value: 'unknown' },
+    accept: {
+        question: 'route', type: 'choice',
+        minProbability: 0.90, minMargin: 0.20,
+        abstainOptions: ['unknown'],
+    },
+    otherwise: 'review',
+    outcome: { route: { $path: 'answers.route.choice' } },
 };
+const decision = applyPolicy({
+    meta: { providerKind: 'decision', probabilitySource: 'native' },
+    answers: {
+        route: {
+            type: 'choice', choice: 'dependency',
+            probabilities: { dependency: 0.95, assertion: 0.04, unknown: 0.01 },
+        },
+    },
+}, policy);
 ```
 
-The thresholds in these examples are illustrative configuration. Choose thresholds
-using evaluation data and the application’s requirements.
+The selected probability is `0.95` and the margin over the next choice is
+`0.91`. Both exceed the thresholds, so `decision.status` is `accepted` and
+`decision.outcome.route` is `dependency`. Choose thresholds using your
+application's evaluation data and requirements.
 
 The raw result is preserved. A valid but uncertain answer produces review or
 abstention according to policy; malformed policy, missing questions, incompatible
 types, or failed outcome projections produce a policy-stage operational error.
-For an eligible probability source, every referenced condition is checked even
-when another branch matches, so an unknown question cannot hide behind
-short-circuit boolean evaluation.
+For an eligible probability source, the policy checks every referenced condition.
+A missing question produces an error even if another condition matches.
 
 ### Conditions
 
 Conditions combine using `{ all: [...] }`, `{ any: [...] }`, or `{ not: condition }`.
-`all` and `any` require nonempty arrays. Each leaf requires an actual comparison;
-an empty question predicate cannot accidentally authorize an action.
+`all` and `any` require nonempty arrays. Each leaf must specify a comparison.
 
 | Question type | Available comparisons |
 | --- | --- |
@@ -148,7 +156,7 @@ status `accepted` itself never means true.
 Scores use rubric indices `0` through `N - 1`, not an implicit unit scale.
 `atLeastLevel` accepts a nonnegative numeric index or an exact, unique label from
 a labelled `scoreLevels` legend. Probability keys remain numeric index strings,
-including for labelled rubrics. Legacy text-only rubric descriptions do not become
+including for labelled rubrics. Text-only rubric descriptions cannot serve as
 label identifiers. A score policy checks the legend/probability index structure and
 score consistency; the originating evaluator owns validation against the request's
 exact rubric and revision.
@@ -172,8 +180,8 @@ such as `{ path: 'extraction.answers.amount.value', min: 10 }`, with the matchin
 `operation`. A path predicate supports `equals`, `min`, and `max`. Missing paths
 are errors by default. For a field that is optional by its native contract,
 explicitly set `missing: 'unmatched'`: an absent path then produces a false
-predicate with a `missing: true` trace. It does not invent a numeric value or
-suppress validation of other predicates. Existing numeric fields must still be
+predicate with a `missing: true` trace. The policy still checks all other
+predicates. Existing numeric fields must be
 finite numbers; an existing `null` or string is a type mismatch for `min`/`max`.
 Equality compares JSON content. Question predicates are restricted to the
 `decision` operation.
@@ -193,14 +201,11 @@ an excluded generative result, which has no native confidence. An allowed source
 must still provide every field its predicates require. This setting is available
 only for decision operations.
 
-Policy evaluation does not normalize probability distributions or reinterpret
-their source. It deliberately does not revalidate an already validated result using
-a guessed probability-sum tolerance. Loading untrusted saved records requires the
-evaluator's import validation and trusted validation settings, including the
-provider's declared probability precision. A serialized result must not select its
-own validation tolerance. The policy API is not a substitute for result validation.
-The adapter can select trusted import validation options from the resolved saved
-request; see [saved-result recovery](./ARCHITECTURE.md#state-and-recovery).
+Policies use probabilities as supplied. Validate [saved results](DATA.md#saved-model-evidence)
+against the provider's probability precision before applying a policy. The direct
+decision adapter can select that precision from the resolved request. If you
+configure a flow validator, it takes over this check. Set the tolerance from
+trusted provider settings and keep it independent of the submitted result.
 
 ### Custom result formats
 
@@ -211,31 +216,40 @@ profile as `{ type: 'module', name: 'external-policy', options: {} }`; register
 `external-policy` in the SDK `policies` registry, or as a configured policy extension.
 Its instance declares `revision` and
 `execute(result, options, { signal })`, returning a policy decision with `status`
-`accepted`, `review`, or `abstained`, `reasons`, and `policyRevision`. The runner adds
-the evaluation/policy identities. Saved-result validation remains the evaluator or
+`accepted`, `review`, or `abstained`, a `reasons` array, and a nonempty string
+`policyRevision`. Only `accepted` decisions can include an `outcome`. The runner
+records the configured module revision and adds the evaluation and policy identities.
+Saved-result validation remains the evaluator or
 validator's responsibility; see [external evaluators](EVALUATORS.md#external-evaluators).
 
 ## Explicit fan-in
 
-Incoming tasks remain independent unless the application explicitly uses
-`createAggregator(rule)`. The aggregator is an in-memory, bounded fan-in utility;
-it does not silently turn every connector into a shared evidence source.
+Use `createAggregator(rule)` to combine events from several sources in memory.
+For example, collect a warehouse scan and a carrier update for the same order.
+For groups that must survive restarts, use [durable aggregation](INCOMING.md#durable-aggregation).
 
 ```js
+import { createAggregator } from '@fayegram-ai/decision-bridge-connectors';
+
 const aggregator = createAggregator({
-  id: 'test-and-log-evidence', revision: '1',
-  sources: ['tests', 'logs'],
-  key: 'correlationId',
-  windowMs: 30_000,
-  dedupeMs: 60_000,
-  maxGroups: 1000, maxEvents: 10_000, maxBytes: 8 * 1024 * 1024,
-  duplicate: 'ignore', late: 'reject', incomplete: 'emit',
+    id: 'order-dispatch', revision: '1',
+    sources: ['warehouse', 'carrier'],
+    key: 'correlationId',
+    windowMs: 30_000,
+    dedupeMs: 60_000,
+    maxGroups: 1000, maxEvents: 10_000, maxBytes: 8 * 1024 * 1024,
+    duplicate: 'ignore', late: 'reject', incomplete: 'emit',
 });
 
-const outcome = aggregator.add({
-  source: 'tests', eventId: 'tests-123', correlationId: 'deployment-456',
-  event: { failures: 2 },
+const first = aggregator.add({
+    source: 'warehouse', eventId: 'scan-123', correlationId: 'order-456',
+    event: { packed: true },
 });
+const second = aggregator.add({
+    source: 'carrier', eventId: 'pickup-123', correlationId: 'order-456',
+    event: { collected: true },
+});
+console.log(first.status, second.status); // pending complete
 ```
 
 Every configured source is required. Each group retains one current event per
@@ -247,8 +261,8 @@ are separate keys.
 
 The window measures processing time from the first admitted event. `occurredAt`
 is carried as source data and does not change window timing. The aggregator owns
-no timer: call `flush()` regularly to expire idle groups. Tests and controlled
-hosts can pass `{ now: epochMilliseconds }` to `add`, `flush`, and `close`.
+no timer. Call `flush()` regularly to expire idle groups. To supply your own
+clock, pass `{ now: epochMilliseconds }` to `add`, `flush` and `close`.
 Backward wall-clock changes are clamped to the last observed time.
 
 | API | Result |
@@ -261,8 +275,8 @@ Backward wall-clock changes are clamped to the last observed time.
 Complete and expired aggregates carry the aggregation ID, rule revision,
 correlation key, source/event identities, ordered evidence, missing source names,
 and timing. Feed a `complete` aggregate into an explicitly configured task/template.
-Choose deliberately whether an `incomplete` outcome is usable evidence. A
-`discarded` outcome is a processing report, not an instruction to evaluate.
+Check `missingSources` before using an `incomplete` outcome. A `discarded`
+outcome reports that the window closed without emitting the group.
 
 Duplicate behavior is explicit:
 
@@ -285,8 +299,8 @@ as `discarded`.
 `dedupeMs` defaults to `windowMs`. Completed groups release evidence and retain
 source event ID tombstones for `dedupeMs` from completion; expired groups retain
 them for `dedupeMs` from the deadline. Duplicate and late-event guarantees end when
-tombstones expire, after `close()`, or when the process restarts. This utility does
-not claim durable aggregation or exactly-once execution.
+tombstones expire, after `close()`, or when the process restarts. If events can
+reappear later, use stable idempotency keys when submitting the resulting tasks.
 
 `maxGroups` includes tombstones. `maxEvents` includes retained IDs from replacements
 and completed groups. Events rejected, ignored as a second source contribution,

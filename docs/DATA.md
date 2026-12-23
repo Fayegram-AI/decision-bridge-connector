@@ -16,10 +16,9 @@ attempts, receipts, deduplication identities, leases, aggregation state, and ins
 sessions. For example, a saved result can resume output planning after a restart without
 repeating inference. Recovery of an interrupted external call can instead require explicit
 reconciliation; see [state and recovery](ARCHITECTURE.md#state-and-recovery).
-Diagnostic indexes merge concurrent planning and terminal job errors atomically. Diagnostic
-origin and notification eligibility metadata are additive within saved schema 3. Recovery
-initializes a missing notification deadline only for never-dispatched eligible work; attempted
-and terminal delivery budgets remain preserved.
+The error history keeps both planning and delivery failures, even when they occur
+concurrently. A failure notification receives its deadline when it becomes
+eligible for delivery. Retries keep that deadline.
 
 File-backed SQLite and PostgreSQL provide durability in either embedded or hosted use.
 Admission acknowledgements, spool/Redis source consumption, and service reload require
@@ -35,7 +34,7 @@ explicit lifetime; applications own any longer-term audit retention and database
 ## Summaries and data parts
 
 `submit`, `run`, `execute`, `get`, listing, and administrative operations return
-schema-v3 summaries. A summary includes execution/evaluation state, timestamps,
+schema-v4 summaries. A summary includes execution/evaluation state, timestamps,
 policy/delivery/chain counts, error count, lineage ceilings, and caller/source
 channel status. Summary projection reads bounded metadata without loading application
 results, output payloads, or receipt bodies. Execution, validation, and administrative work
@@ -104,32 +103,77 @@ their code and disposition with `detailsUnavailable: true`; the originating job 
 diagnostic within the same limit. Oversized annotations are summarized before terminal settlement.
 Evaluation reconciliation reasons use a separate 64 KiB JSON budget.
 Configuration files have an independent 4 MiB limit. Transport limits also apply.
-Core result metadata versions, including media schemas 7 and 8, are opaque result
-data within Connector saved schema 3. A provider's larger request or JSON-node budget
-does not enlarge Connector's per-value limits.
+Connector schema 4 preserves the evaluator's result, including its own schema
+version. Provider request limits and Connector per-value limits apply independently.
 Submission, operation and process protocol wrappers are captured separately from application
 values. Their full wire messages still obey the transport byte limit. Source and runtime
 identity hashing preserve canonical content without charging wrapper depth to captured values.
 
-Built-in stores keep canonical JSON values in immutable 64 KiB binary chunks and
-link them to owning records. Identical values can share storage within a namespace.
-Once collection starts, a value is excluded from deduplication and new ownership links
-before any chunk is deleted. Re-admitting identical content stages an intact replacement
-while later maintenance passes finish removing the old chunks.
-PostgreSQL reference pins use compatible key-share locks; collection takes an
-exclusive lock on one unreferenced blob at a time. See the PostgreSQL
-[row-lock contract](https://www.postgresql.org/docs/18/explicit-locking.html).
-PostgreSQL hydrated job and aggregation reads hold their owning metadata row lock until reading
-finishes, so concurrent replacement and collection cannot remove their selected evidence.
-Aggregation callbacks and subsequent staged writes run after the read transaction ends.
-Transactions publish metadata and ownership together; network I/O occurs after
-snapshot capture, without holding task/job database locks for a client connection.
+Built-in stores keep canonical JSON in immutable 64 KiB chunks. Identical values
+can share storage within a namespace. If cleanup has started removing a value,
+submitting identical content stores a complete new copy.
+
+On PostgreSQL, reading a job or aggregation group can briefly delay updates to
+that record. The store protects the selected evidence until the read finishes.
+Aggregation callbacks run after the read transaction closes. A client streaming
+a snapshot holds a lease without keeping database row locks open for the transfer.
 
 Transfer defaults are `maxTransfers: 16` active snapshot/import sessions per
 namespace, `transferIdleMs: 300000`, and `maxTransferBytes: 1073741824` wire bytes
 per transfer. Completed import sessions retain their slot until closed or expired.
 Raise these store limits explicitly for an application's workload. The idle lease
 is renewable; it is separate from HTTP response and source-processing budgets.
+
+## Saved model evidence
+
+Keep the original request and the complete result, including `meta`. Choose
+a flow that accepts `result` and trusts the original provider and model.
+When the flow relies on a direct decision or extraction evaluator for validation,
+submit both values together. For example, given `originalRequest` and `savedResult`
+from a previous evaluation, use this submission with the SDK or serialize it as
+JSON for the CLI.
+
+```js
+const submission = {
+    flow: 'review',
+    kind: 'result',
+    result: savedResult,
+    validation: { request: originalRequest },
+};
+```
+
+An explicit flow validator replaces the evaluator's saved-result checks.
+Routed evaluators require one for result input. Check the saved envelope and
+request against the provider and model rules your application trusts.
+
+The direct decision adapter checks the saved [model metadata](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/README.md#result-semantics)
+against the original request and the destination evaluator's configuration.
+Keep the requested, resolved and reported identifiers intact. An alias or a
+service build label can differ from the model used for dispatch. Replacing
+these values with a single identifier can invalidate the saved result.
+
+The direct decision adapter and built-in extraction adapters require
+`meta.modelOrigin` and `meta.resolvedModel`. Missing or inconsistent model
+evidence causes `INVALID_SAVED_OUTPUT` during submission, import or reprocessing.
+An origin of `default` must identify the provider's default selector. Changing
+the destination model cannot supply missing evidence.
+
+When the original request omitted `model`, [bind the original model](EVALUATORS.md#model-selection)
+if the destination would select a different default or disallows the fallback
+that supplied it. Preserve the original request and any explicit selector.
+
+### Reusing an evaluation
+
+| Goal | Operation | Effect |
+| --- | --- | --- |
+| Apply policies without delivering | `reprocess(taskId, { flow })` | Uses the saved result. The flow defaults to the original flow. |
+| Send new deliveries | `redeliver(taskId, { flow })` | Requires an explicit destination and creates new delivery IDs. |
+| Move evidence between stores | `importTask(stream, { flow })` | Admits a new root execution and can trigger destination deliveries. |
+| Run inference again | `reevaluate(taskId, { flow })` | Requires a retained request and a flow that accepts `request`. |
+
+The first three operations require a destination that accepts `result`. They
+reuse the retained validation context and, when available, the normalized
+request. Only `reevaluate` starts a new evaluation.
 
 ## Framed export and import
 
@@ -146,7 +190,7 @@ closes its stream-owned leases on completion or failure. If cleanup cannot reach
 the store, the lease expires under `transferIdleMs`.
 
 The wire format is newline-terminated canonical JSON frames with increasing `seq`:
-one schema-v3 `header`, fragmented task/job `record` frames, unique value `chunk`
+one schema-v4 `header`, fragmented task/job `record` frames, unique value `chunk`
 frames sorted by SHA-256 in code point order, and one `end` trailer. Value order is independent
 of host locale and database collation. Each frame is at most 256 KiB; record/value
 fragments carry at most 64 KiB decoded base64 data. Metadata uses value hashes
@@ -164,11 +208,8 @@ The worker uses the destination flow's policies and connections to plan new work
 including deliveries. For validation alone, choose a result flow with no connections.
 The archive checksum supplies a stable destination admission key for completion retries.
 
-For a Cloudflare extraction archive, select a destination with the original provider
-and model settings. A saved request that omitted `model` relies on that profile's
-default. Import and reprocess validate the original request and result together.
-If the destination uses a custom `validator`, validate the saved envelope and
-`validation.request` against the provider contract and model you trust.
+See [saved model evidence](#saved-model-evidence) when the original and
+destination evaluators have different defaults.
 
 MCP and JSON operation clients use explicit sessions. SDK callers can use the same
 methods when they need to resume by cursor or retry an individual frame. The caller
@@ -176,11 +217,20 @@ owns these sessions and should close them even when an operation fails.
 
 1. `openSnapshot(taskId)`, then `readExportFrames(snapshotId, { after, limit })`.
    Export pages default to one frame and allow at most eight. Repeating a cursor
-   returns the same frames. Close with `closeSnapshot`.
-2. `openImport({ flow })`, `appendImport(transferId, frame)` for each frame, then
-   `finishImport(transferId)`. Repeating an identical sequence is idempotent;
-   conflicting reuse fails. Finish requires the verified trailer and the pinned
-   destination revision. Close with `closeImport`, including on failure.
+   returns the same frames. Pass the returned `next` cursor as `after` until the
+   page ends with the integrity trailer and `next` is `null`. Close with `closeSnapshot`.
+2. Call `openImport({ flow })` and use the returned `id` as the transfer ID.
+   Await `appendImport(transferId, frame)` for each frame in sequence. Its
+   `nextSequence` identifies the next frame to send. When `verified` is true,
+   call `finishImport(transferId)`. Every finish call, including a retry after
+   completion, requires the verified trailer and the pinned destination revision.
+   Close with `closeImport`, including on failure.
+
+If an append reply is lost, resend the same frame with the same sequence number.
+The store accepts an identical retry and rejects conflicting data. Overlapping
+retries can finish in either order. Keep the highest `nextSequence` reported
+for that session. SDK callers can check the current expiry by reading
+`expiresAt` from `await runner.describeImport(transferId)`.
 
 Verified sessions retain their admitted execution and deduplication identity through finish
 retries, including a failed completion write. Matching sessions share that protection until all
@@ -201,8 +251,11 @@ selected value through a snapshot. Ordinary report output remains a summary.
 
 ## Schema boundary
 
-Configuration, reports, persisted stores, process envelopes, and transfer headers
-use schema version 3. Reuse an existing schema-3 store with the same namespace and
-matching flow revisions to resume compatible work. Schema-1 and schema-2 stores
-and archives fail with `UNSUPPORTED_SCHEMA` before schema changes or admission.
-Keep those databases and archives separate and configure a fresh store for schema 3.
+Use `schemaVersion: 4` for configuration, reports, process envelopes, stored tasks
+and transfer headers. Runners and stores expose this version in their
+[capabilities](INTEGRATIONS.md#store-extension-contracts). Import and reprocessing
+apply the destination's [saved-result checks](#saved-model-evidence).
+
+SQLite and PostgreSQL stores manage tables and indexes with the `dbc4_` prefix.
+Reserve those names for the Connector. A namespace separates work within these
+tables. Workers sharing a namespace need [matching flow revisions](NODE.md#workers-in-a-shared-namespace).

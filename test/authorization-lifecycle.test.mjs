@@ -1,3 +1,4 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -137,7 +138,7 @@ for (const mode of ['timeout', 'shutdown', 'success', 'denial', 'throw']) test(`
 
 test('MCP HTTP contains per-request setup failure after startup validation', async () => {
     let reads = 0;
-    const runner = { get() {}, get ready() { if (++reads === 1) return Promise.resolve({ a: {} }); throw new Error('private setup detail'); } };
+    const runner = { ...runnerSchema, get() {}, get ready() { if (++reads === 1) return Promise.resolve({ a: {} }); throw new Error('private setup detail'); } };
     const handler = await createMcpHttpHandler({ runner, flows: ['a'] });
     const server = createServer(handler); server.listen(0, '127.0.0.1'); await once(server, 'listening');
     try {

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createService } from '../src/node/index.mjs';
 import { bounded } from '../src/util.mjs';
 
-const base = { schemaVersion: 3, host: { role: 'ingress', drainMs: 3000 },
+const base = { schemaVersion: 4, host: { role: 'ingress', drainMs: 3000 },
     store: { type: 'sqlite', options: { path: 'state.sqlite' } },
     validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };

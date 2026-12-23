@@ -1,11 +1,14 @@
 import { DecisionError, validateResult } from '@fayegram-ai/decision-bridge';
-import { CloudflareExtractionProvider } from '@fayegram-ai/decision-bridge/extraction';
+import { CloudflareExtractionProvider, OpenRouterExtractionProvider } from '@fayegram-ai/decision-bridge/extraction';
+import { modelId, validModelOrigin, validateModelEvidence } from './decision-evidence.mjs';
 import { assert, freeze, identifier, isRecord, keysOnly, snapshot, validateSignal } from './util.mjs';
 
 // Internal identity map. A provider name or flow option cannot enable a worker preflight.
 const directCloudflareProviders = new WeakMap();
 const cloudflarePrototype = CloudflareExtractionProvider.prototype;
 const { validate: validateCloudflare, extract: extractCloudflare } = cloudflarePrototype;
+const extractionValidators = new Map([cloudflarePrototype, OpenRouterExtractionProvider.prototype]
+    .map(({ validateResult, validate }) => [validateResult, validate]));
 
 export function inheritExtractionPreflight(source, configured) {
   const provider = directCloudflareProviders.get(source);
@@ -18,8 +21,8 @@ export function directCloudflarePreflight(evaluator) {
   return request => {
     try { validateCloudflare.call(provider, request); }
     catch (error) {
-      // Core reads its private settings first. Only a branded receiver can reach its validation errors.
-      // Check for later overrides by descriptor so a host's getter never runs before the marker.
+      // Cloudflare validation checks the receiver before it can raise a DecisionError.
+      // Inspect descriptors to avoid calling a host getter before recording invocation.
       if (error instanceof DecisionError && Object.getPrototypeOf(provider) === cloudflarePrototype &&
           !Object.hasOwn(provider, 'validate') && !Object.hasOwn(provider, 'extract') &&
           Object.getOwnPropertyDescriptor(cloudflarePrototype, 'validate')?.value === validateCloudflare &&
@@ -67,8 +70,8 @@ export function decisionEvaluator(bridge, { revision = '1', validationOptions = 
     execute: (request, options) => bridge.evaluate(request, options),
     validateSaved(result, request) {
       const resolved = bridge.validate(request);
-      // Core returns an immutable JSON clone. Recapturing it would charge added
-      // resolution metadata against the already-bounded application request.
+      // Reuse the immutable validation result so model metadata does not count
+      // against the application request limit.
       const selected = resolver ? resolver(resolved) : fixedPolicy;
       if (selected && typeof selected.then === 'function') {
         Promise.resolve(selected).catch(() => {});
@@ -80,11 +83,13 @@ export function decisionEvaluator(bridge, { revision = '1', validationOptions = 
       const valid = (condition, message) => assert(condition, message, 'INVALID_SAVED_OUTPUT');
       valid(isRecord(metadata) && metadata.providerKind === bridge.providerKind && metadata.provider === bridge.provider,
         'Saved result provenance does not match its configured evaluator.');
-      valid(metadata.requestedModel === resolved.model && typeof metadata.probabilitySource === 'string' && metadata.probabilitySource.trim().length > 0,
+      valid(modelId(metadata.requestedModel) && metadata.requestedModel === resolved.model &&
+        typeof metadata.probabilitySource === 'string' && metadata.probabilitySource.trim().length > 0,
         'Saved decision model or probability provenance is invalid.');
       valid(typeof metadata.bridgeVersion === 'string' && metadata.bridgeVersion.length > 0 &&
         Number.isSafeInteger(metadata.schemaVersion) && metadata.schemaVersion >= 1,
       'Saved decision version metadata is invalid.');
+      validateModelEvidence(checked, request, bridge);
       valid(['totalDurationMs', 'observerDurationMs'].every(key => typeof metadata[key] === 'number' && metadata[key] >= 0) &&
         Array.isArray(metadata.observerFailures) && metadata.observerFailures.every(name => typeof name === 'string'),
       'Saved decision observation metadata is invalid.');
@@ -105,6 +110,40 @@ export function routedDecisionEvaluator(router, { revision = '1', callOptions = 
     execute: (request, options) => router.evaluate(request, routingCall(configured, options)) });
 }
 
+/** Check native extraction evidence against the destination's model policy.
+ * The provider's result validator has already checked the original request. */
+function validateExtractionEvidence(provider, saved, request) {
+    if (!['cloudflare-extraction', 'openrouter-extraction'].includes(saved?.meta?.provider)) return;
+    const { modelOrigin, requestedModel, resolvedModel, modelSource, reportedModel } = saved.meta;
+    assert(validModelOrigin(saved.meta) && modelId(requestedModel) && modelId(resolvedModel) &&
+        modelSource === 'reported' && modelId(reportedModel) && reportedModel === saved.extraction.model,
+        'Invalid extraction model evidence.');
+    if (saved.meta.provider === 'cloudflare-extraction') {
+        assert(Object.values(request.fields).every(field => field.type !== 'forecast' || field.horizon !== undefined),
+            'Clairic forecasts require a horizon.');
+    }
+    const explicit = modelOrigin === 'request';
+    const supplied = Object.hasOwn(request, 'model');
+    if (explicit) assert(supplied, 'Missing extraction request selector.');
+    // A preflight snapshot may contain a model filled in by the provider. Do
+    // not turn that selector into permission to use a disabled fallback.
+    const { model, ...original } = request;
+    if (supplied && !explicit) provider.validateResult(saved, original);
+    const validate = extractionValidators.get(provider.validateResult);
+    const direct = validate && provider.validate === validate;
+    // Native clients can resolve the selector without reserializing archived
+    // media. Give wrappers their own request shape for synchronous preflight.
+    const input = direct ? { ...(explicit ? { model } : {}), state: 'text', fields: { value: { type: 'text' } } }
+        : explicit ? request : original;
+    try {
+        assert(provider.validate(input).model === resolvedModel, 'Saved extraction model conflicts with the provider.');
+    } catch (error) {
+        // Model selection precedes wire sizing. A tighter dispatch budget
+        // alone cannot invalidate an otherwise valid offline result.
+        if (!(error instanceof DecisionError && error.code === 'REQUEST_TOO_LARGE')) throw error;
+    }
+}
+
 export function extractionEvaluator(provider, { revision = '1' } = {}) {
   const { extract, validate } = provider ?? {};
   assert(typeof extract === 'function' && typeof validate === 'function' && typeof provider.validateResult === 'function', 'A public extraction provider is required.');
@@ -112,7 +151,11 @@ export function extractionEvaluator(provider, { revision = '1' } = {}) {
     validate(request) { provider.validate(request); return request; },
     execute: (request, { signal }) => provider.extract(request, { signal }),
     validateSaved(result, request) {
-      try { return freeze(snapshot(provider.validateResult(result, request))); }
+      try {
+        const saved = snapshot(provider.validateResult(result, request));
+        validateExtractionEvidence(provider, saved, request);
+        return freeze(saved);
+      }
       catch { assert(false, 'Saved extraction output or provenance is invalid.', 'INVALID_SAVED_OUTPUT'); }
     } });
   if (validate === validateCloudflare && extract === extractCloudflare) directCloudflareProviders.set(evaluator, provider);

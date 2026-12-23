@@ -25,6 +25,17 @@ function fixture(options = {}) {
         connections: () => connections, closes: () => closes };
 }
 
+test('Live counts admission only after receiving an execution summary for its flow', async () => {
+    const runner = createRunner(configuration); const live = fixture();
+    const attachment = attachLiveController({ controller: live.controller, flow: 'a',
+        runner: { ...runner, run: () => ({ status: 'completed' }) } });
+    try {
+        live.emit(); await attachment.drain();
+        assert.equal(attachment.status().admitted, 0);
+        assert.equal(attachment.status().failed, 1);
+    } finally { await attachment.stop(); await runner.close(); }
+});
+
 test('Live waits for all hosted sources before connecting and admitting a decision', async () => {
     const runner = createRunner(configuration); const outcome = Promise.withResolvers();
     const live = fixture({ onOutcome: outcome.resolve }); const entered = Promise.withResolvers(); const release = Promise.withResolvers();

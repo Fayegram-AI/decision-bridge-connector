@@ -51,9 +51,12 @@ test('lost source acknowledgement is retained independently from successful exec
 test('durable aggregation rejects late members and flushes explicit incomplete evidence', async () => {
     const runner = createRunner({ evaluators: { e: { revision: '1', execute: async value => value } },
         flows: { a: { revision: '1', inputs: ['event'], evaluator: 'e', template: { $path: '$' } } } });
-    const aggregate = createDurableAggregator({ runner, rule: { id: 'pair', revision: '1', flow: 'a', sources: ['one', 'two'], windowMs: 10, incomplete: 'emit' } });
+    const aggregate = createDurableAggregator({ runner, rule: { id: 'pair', revision: '1', flow: 'a', sources: ['one', 'two'],
+        windowMs: 10, incomplete: 'emit', duplicate: 'ignore' } });
     try {
         await aggregate.add({ source: 'one', eventId: '1', correlationKey: 'case', event: 1 }); await sleep(15);
+        await assert.rejects(aggregate.add({ source: 'one', eventId: 'new', correlationKey: 'case', event: 2 }), { code: 'LATE_EVENT' });
+        await aggregate.add({ source: 'one', eventId: '1', correlationKey: 'case', event: 1 });
         await assert.rejects(aggregate.add({ source: 'two', eventId: '2', correlationKey: 'case', event: 2 }), { code: 'LATE_EVENT' });
         await aggregate.flush(); assert.equal((await runner.list()).items.length, 1);
     } finally { await runner.close(); }

@@ -1,31 +1,37 @@
 # Decision Bridge Connectors
 
-An embeddable execution and integration SDK for [Decision Bridge](https://github.com/Fayegram-AI/decision-bridge).
-Named flows accept requests, events, or existing results. They apply application policies
-and deliver selected outputs to APIs, scripts, AI tools, queues, files, and application callbacks.
-The package also ships a CLI and service host for running configured flows. Applications can
-embed the SDK in an existing pipeline or let a host manage incoming work and background workers.
+Use Decision Bridge Connectors to evaluate requests, apply your application's policies,
+and send results to APIs, scripts, AI tools, queues, files, or callbacks. A named flow
+defines the inputs it accepts and what each destination receives.
+
+Embed the SDK in your application, run a flow from the CLI, or start a service
+to receive events and process queued work. The [offline example](#run-the-offline-example)
+runs without provider credentials.
+
 Node features require Node 22.17 or later. Windows spool sources also require libuv 1.51 or
 later, included in Node 22.17 and Node 24.2. See [spool runtime requirements](docs/NODE.md#spool-sources).
 
-Built-in evaluators use Decision Bridge for provider calls. Custom evaluators can call
+Built-in evaluators use [Decision Bridge](https://github.com/Fayegram-AI/decision-bridge)
+for provider calls. Custom evaluators can call
 external decision services or rules engines directly. See
 [evaluators and provider routing](docs/EVALUATORS.md) for contracts and selection behavior.
 
 ## Installation
 
-Install [Decision Bridge Connectors from npm](https://www.npmjs.com/package/@fayegram-ai/decision-bridge-connectors/v/0.1.3)
+Install [Decision Bridge Connectors from npm](https://www.npmjs.com/package/@fayegram-ai/decision-bridge-connectors/v/0.1.4)
 in the application that will use the SDK or CLI.
 
 ```sh
-npm install @fayegram-ai/decision-bridge-connectors@0.1.3
+npm install @fayegram-ai/decision-bridge-connectors@0.1.4
 npx decision-bridge-connectors --help
 ```
 
-The package includes Decision Bridge 0.1.10 as a dependency. Memory storage needs no database setup.
+The package includes Decision Bridge 0.1.11 as a dependency. Memory storage needs no database setup.
+Set `schemaVersion` to `4` in Node configuration files. See
+[storage and transfer requirements](docs/DATA.md#schema-boundary) and [model selection](docs/EVALUATORS.md#model-selection).
 For adapters that require additional packages, see the
 [supported peer versions](docs/INTEGRATIONS.md#optional-dependencies-and-ownership).
-For guides that match your installed version, select its [source tag](https://github.com/Fayegram-AI/decision-bridge-connector/tags).
+Browse the [0.1.4 guides](https://github.com/Fayegram-AI/decision-bridge-connector/blob/v0.1.4/docs/README.md).
 
 ## Choose the input and output independently
 
@@ -35,10 +41,13 @@ For guides that match your installed version, select its [source tag](https://gi
 | `event` | Map an event through the flow template, then evaluate. |
 | `result` | Validate existing evidence and apply policies without inference. |
 
-Each outgoing connection selects a condition and a payload. A raw audit destination can
-receive every successful result while an action destination receives only decisions accepted
-by its policy profile. Review and abstention remain explicit outcomes; the package does not
-invent a winning choice when evidence is insufficient.
+For a result-only flow, set `inputs: ['result']` and register a validator as in
+the [embedded example](#embedded-sdk). To validate a saved Decision Bridge result
+with a direct evaluator, include the [original request](docs/DATA.md#saved-model-evidence).
+
+Each outgoing connection selects a condition and a payload. For example, send every
+successful result to an audit log, send accepted decisions to an action endpoint,
+and route decisions that need review to a separate queue. A policy can also abstain.
 
 Payloads are `raw-result`, `final-decision`, `final-decision-with-result`, `failure`, or `report`.
 Conditions are `evaluation.succeeded`, `decision.accepted`, `decision.review`,
@@ -48,8 +57,9 @@ adapt the selected payload to each recipient. Caller replies have separate selec
 
 ## Run the offline example
 
-Copy the bundled examples into an application-owned directory, then run them with the
-installed CLI. Run these commands from the application directory where you installed the package:
+Run the commands below from the application directory where you installed the package.
+The first command copies the examples into a new `connector-examples` directory.
+Choose a different directory if that name is already in use.
 
 ```sh
 node --input-type=module -e "import { cp } from 'node:fs/promises'; await cp('node_modules/@fayegram-ai/decision-bridge-connectors/examples', 'connector-examples', { recursive: true, force: false, errorOnExist: true });"
@@ -59,13 +69,19 @@ npx decision-bridge-connectors run --config connector-examples/offline.config.js
 npx decision-bridge-connectors batch --config connector-examples/offline.config.json --input connector-examples/events.jsonl
 ```
 
-The example uses a deterministic evaluator, SQLite, and two policy profiles. `preview`
-initializes `connector-examples/state.sqlite` and saves a preview snapshot without
-running inference or delivering output. Running `task.json` writes two JSON files
-to `connector-examples/out/`. The raw audit file contains `answers.ready.noul` equal
-to `0.8`, and the review file contains `decision.status` equal to `review`.
-The example validator checks the shape of the sample data. Use a validator that
-checks the evidence your application accepts.
+The example stores its state in `connector-examples/state.sqlite` and writes
+deliveries to `connector-examples/out/`.
+
+| Command and input | What to expect |
+| --- | --- |
+| `preview` with `task.json` | Saves a preview snapshot without running the evaluator or sending output. |
+| `run` with `task.json` | Writes an audit file with `answers.ready.noul` of `0.8` and a review file with `decision.status` of `review`. The `action` policy requires at least `0.95` for acceptance. |
+| `run` with `decision-task.json` | Applies the same policy to a saved result of `0.98` and returns an `accepted` decision without inference. |
+| `batch` with `events.jsonl` | Processes two events and prints one JSON reply per line. |
+
+The sample validator checks the shape of a saved result. Use a validator that also
+checks the evidence your application trusts. The inputs include idempotency keys,
+so repeating a command can return an existing execution.
 
 ## Embedded SDK
 
@@ -149,8 +165,10 @@ transports, and service hosting.
 ## Report a problem
 
 Report bugs in the [Connector issue tracker](https://github.com/Fayegram-AI/decision-bridge-connector/issues).
-Include the Connector version, runtime version, and a minimal example that reproduces the problem.
-Remove credentials and sensitive data before sharing examples or logs.
+Include the Connector version, runtime version, and a minimal example using synthetic data.
+Keep database files and execution exports private. They can contain requests, results,
+and delivery payloads. Remove credentials, authorization headers, and sensitive data
+from any logs you share.
 
 ## License
 

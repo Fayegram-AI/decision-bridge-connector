@@ -1,6 +1,8 @@
+import { SCHEMA_VERSION } from '../contracts.mjs';
 import { assert, snapshot } from '../util.mjs';
 import { restoreReferences } from './data-ref.mjs';
 
+export const TABLE_PREFIX = `dbc${SCHEMA_VERSION}`;
 export const TABLES = ['tasks', 'jobs', 'dedup', 'controls', 'aggregates', 'blobs', 'chunks', 'refs', 'owners', 'records', 'frames'];
 export const COLUMNS = ['id', 'namespace', 'flow', 'kind', 'state', 'taskId', 'destination', 'placement',
     'required', 'runAt', 'leaseUntil', 'createdAt', 'expiresAt', 'token', 'priority', 'sequence', 'orderingKey', 'rootId', 'revision', 'ruleId',
@@ -9,7 +11,7 @@ export const NUMERIC = new Set(['required', 'runAt', 'leaseUntil', 'createdAt', 
 
 export function tableName(name) {
     assert(TABLES.includes(name), 'Unknown storage collection.');
-    return `dbc3_${name}`;
+    return `${TABLE_PREFIX}_${name}`;
 }
 
 export function querySql(where, dialect, start = 0, after) {

@@ -138,7 +138,7 @@ test('reply and source acknowledgement preserve uncertain and failed receipt sta
         }
         assert.equal((await runner.reply(task.taskId, () => ({ status: 'invalid' }))).status, 'unknown');
         assert.equal((await runner.acknowledge(task.taskId, () => ({ status: 'submitted' }))).status, 'unknown');
-        assert.equal((await runner.acknowledge(task.taskId, () => 1)).status, 'acknowledged');
+        assert.equal((await runner.acknowledge(task.taskId, () => 1)).status, 'unknown');
         assert.equal((await runner.get(task.taskId)).status, 'completed');
     } finally { await runner.close(); await store.close(); await rm(directory, { recursive: true }); }
 });

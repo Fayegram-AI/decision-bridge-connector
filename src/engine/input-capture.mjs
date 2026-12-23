@@ -13,6 +13,13 @@ export function captureCompletion(value, maxBytes) {
     return snapshot(value, { maxBytes, rootValueKeys: completionFields });
 }
 
+/** Operator updates settle downstream work after delivery acceptance. */
+export function captureFinalCompletion(value, maxBytes) {
+    const completion = captureCompletion(value, maxBytes);
+    assert(isRecord(completion) && ['completed', 'failed'].includes(completion.status), 'Invalid completion state.');
+    return completion;
+}
+
 /** Only a recovered result or a confirmed failure may unblock evaluation planning. */
 export function captureEvaluationResolution(resolution, maxBytes) {
     const value = captureObject(resolution, ['result'], maxBytes);

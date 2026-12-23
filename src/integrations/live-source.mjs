@@ -1,3 +1,4 @@
+import { assertRunnerSchema } from '../contracts.mjs';
 import { abortError, assert, bounded, delay, identifier, keysOnly, publicError } from '../util.mjs';
 import { attachLiveController } from './live.mjs';
 import { SOURCE_BINDING, sourceBinding, validateSourceBinding } from '../source-binding.mjs';
@@ -33,6 +34,7 @@ export function createLiveSource({ connect, flow, sessionId, reconnect = {}, onE
         [SOURCE_BINDING]: binding,
         health() { return { ready: state === 'listening' && active !== null && !cleanupFailures.length, state }; },
         async start({ runner, signal, role = 'all', whenActive }) {
+            assertRunnerSchema(runner);
             assert(!started && !closed, 'Live source is already started or closed.');
             assert(['all', 'ingress'].includes(role), 'Live sources require an incoming host role.');
             assert(whenActive === undefined || typeof whenActive?.then === 'function', 'Live activation must be a promise.');

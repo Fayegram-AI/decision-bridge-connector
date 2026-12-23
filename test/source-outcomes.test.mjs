@@ -55,12 +55,15 @@ test('source backpressure includes the configured caller reply budget', { timeou
     const messages = [1, 2].map(result => ({ input: { ...input, result },
         async reply(report, { signal }) {
             assert(signal instanceof AbortSignal); assert.equal(report.status, 'completed');
-            await sleep(1300, undefined, { signal }); replied++; return { status: 'acknowledged' };
+            // Hold the first slot longer than all non-reply budgets combined (3300 ms).
+            if (result === 1) await sleep(3600, undefined, { signal });
+            else assert.equal(replied, 1);
+            replied++; return { status: 'acknowledged' };
         }, acknowledge() { acknowledged++; },
     }));
     try {
         const result = await consumeSource(runner, createIterableSource(messages, { name: 'replies' }), { concurrency: 1,
-            processingTimeoutMs: 100, acknowledgementTimeoutMs: 10, observerTimeoutMs: 10, replyTimeoutMs: 2000,
+            processingTimeoutMs: 1000, acknowledgementTimeoutMs: 100, observerTimeoutMs: 100, replyTimeoutMs: 5000,
             onOutcome: (outcome, { signal }) => { assert(signal instanceof AbortSignal); outcomes.push(outcome); } });
         assert.equal(result.stopped, 'exhausted'); assert.equal(result.received, 2);
         assert.equal(result.sourceErrors, 0); assert.equal(result.completed, 2);

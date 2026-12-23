@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createService } from '../src/node/service.mjs';
 
-const configuration = store => ({ schemaVersion: 3, namespace: `reload-store-${crypto.randomUUID()}`, store,
+const configuration = store => ({ schemaVersion: 4, namespace: `reload-store-${crypto.randomUUID()}`, store,
     host: { role: 'ingress' }, validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
 

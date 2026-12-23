@@ -64,7 +64,7 @@ test('MCP server and outgoing client interoperate with official peers', async ()
 test('configuration registry loads a custom evaluator without engine changes', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-extension-'));
     await writeFile(join(directory, 'extension.mjs'), `export default { apiVersion: 1, revision: '1', schema: {type:'object'}, create() { return { revision:'1', execute: async value => ({echo:value}) }; } };`);
-    const runner = await createConfiguredRunner({ schemaVersion: 3, extensions: [{ kind: 'evaluator', name: 'custom', module: './extension.mjs' }],
+    const runner = await createConfiguredRunner({ schemaVersion: 4, extensions: [{ kind: 'evaluator', name: 'custom', module: './extension.mjs' }],
         evaluators: { test: { type: 'custom' } }, flows: { a: { revision: '1', evaluator: 'test', inputs: ['request'], connections: [] } } }, { baseDir: directory });
     try { assert.deepEqual((await runner.run({ flow: 'a', kind: 'request', request: 3 })).evaluation.result, { echo: 3 }); }
     finally { await runner.close(); await rm(directory, { recursive: true }); }

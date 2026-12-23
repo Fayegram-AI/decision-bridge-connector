@@ -55,12 +55,12 @@ test('output validation rejection, false results and timeouts prevent recipient 
     }
 });
 
-test('configured boolean output schemas are enforced and supported by published configuration schema', async () => {
+test('the configuration schema accepts boolean output schemas and the runner enforces them', async () => {
     const { readFile } = await import('node:fs/promises');
     const validateConfig = new Ajv({ strict: true }).compile(JSON.parse(await readFile(new URL('../schemas/config.schema.json', import.meta.url))));
     for (const outputSchema of [false, true]) {
         const directory = await mkdtemp(join(tmpdir(), 'dbc-output-schema-'));
-        const config = { schemaVersion: 3, placements: ['local'], validators: { v: { type: 'schema', options: { schema: {} } } },
+        const config = { schemaVersion: 4, placements: ['local'], validators: { v: { type: 'schema', options: { schema: {} } } },
             connectors: { sink: { type: 'file', options: { directory } } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v', connections: [
                 { id: 'out', connector: 'sink', when: 'always', payload: 'raw-result', placement: 'local', outputSchema },
             ] } } };
@@ -78,7 +78,7 @@ test('configured async schemas reject invalid data and repeated schema IDs remai
     const directory = await mkdtemp(join(tmpdir(), 'dbc-async-schema-'));
     const schema = { $id: 'urn:dbc:async-input', $async: true, type: 'boolean' };
     const outputSchema = { $id: 'urn:dbc:async-output', $async: true, const: false };
-    const config = { schemaVersion: 3, placements: ['local'], validators: {
+    const config = { schemaVersion: 4, placements: ['local'], validators: {
         v: { type: 'schema', options: { schema } }, duplicate: { type: 'schema', options: { schema } },
     }, connectors: { sink: { type: 'file', options: { directory } } }, flows: { a: {
         revision: '1', inputs: ['result'], validator: 'v', connections: ['one', 'two'].map(id => ({
@@ -108,7 +108,7 @@ export default { apiVersion: 1, revision: '1', schema: { $async: true, type: 'ob
     properties: { allow: { const: true } }, additionalProperties: false },
     create(_options, { baseDir }) { writeFileSync(join(baseDir, 'constructed'), 'created');
         return { revision: '1', send: async () => ({ status: 'acknowledged' }) }; } };`);
-    const config = { schemaVersion: 3, extensions: [{ kind: 'outgoing', name: 'guarded', module: './guarded.mjs' }],
+    const config = { schemaVersion: 4, extensions: [{ kind: 'outgoing', name: 'guarded', module: './guarded.mjs' }],
         validators: { v: { type: 'schema', options: { schema: {} } } },
         connectors: { sink: { type: 'guarded', options: { allow: false } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };

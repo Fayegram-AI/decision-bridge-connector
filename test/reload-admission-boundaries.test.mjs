@@ -9,7 +9,7 @@ import { bounded, delay } from '../src/util.mjs';
 import { createService } from '../src/node/service.mjs';
 
 const base = {
-    schemaVersion: 3,
+    schemaVersion: 4,
     store: { type: 'sqlite', options: { path: 'state.sqlite' } },
     validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } },
@@ -51,7 +51,7 @@ test('invalid replacement listener settings are rejected while the old listener 
     } finally { await service?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-for (const mode of ['retry', 'legacy store retry', 'reconcile']) {
+for (const mode of ['retry', 'custom store retry', 'reconcile']) {
     test(`reload retains a worker for delivery ${mode} and reaps it after recovery`, async () => {
         const directory = await mkdtemp(join(tmpdir(), 'dbc-reload-recovery-'));
         let requests = 0; let service;
@@ -74,21 +74,21 @@ for (const mode of ['retry', 'legacy store retry', 'reconcile']) {
                 };`);
                 config.extensions = [{ kind: 'evaluator', name: 'echo', module: 'echo.mjs' }];
                 config.evaluators = { e: { type: 'echo' } };
-            } else if (mode === 'legacy store retry') {
+            } else if (mode === 'custom store retry') {
                 const sqlite = new URL('../src/storage/sqlite.mjs', import.meta.url).href;
-                await writeFile(join(directory, 'legacy.mjs'), `
+                await writeFile(join(directory, 'custom-store.mjs'), `
 import { createSQLiteStore } from ${JSON.stringify(sqlite)};
 import { join } from 'node:path';
 export default { apiVersion: 1, revision: '1', schema: { type: 'object' }, create(_options, { baseDir }) {
     const store = createSQLiteStore(join(baseDir, 'state.sqlite'));
     return { ...store, pendingJobs(...args) {
-        if (args.length !== 2) throw new Error('Unsupported pendingJobs arguments.');
+        if (!args[2]?.includeRecoverable) throw new Error('Recovery query required.');
         return store.pendingJobs(...args);
     } };
 } };
 `);
-                config.extensions = [{ kind: 'store', name: 'legacy', module: 'legacy.mjs' }];
-                config.store = { type: 'legacy' };
+                config.extensions = [{ kind: 'store', name: 'custom-store', module: 'custom-store.mjs' }];
+                config.store = { type: 'custom-store' };
             }
             service = await createService(config, { baseDir: directory });
             const { taskId } = await service.runner.run({ flow: 'a', kind: 'result', result: 1 }, { waitFor: 'settled' });

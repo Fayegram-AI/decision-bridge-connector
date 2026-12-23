@@ -4,6 +4,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { createRunner, createMemoryStore, ConnectorError } from '../src/index.mjs';
 import { createSQLiteStore } from '../src/storage/sqlite.mjs';
 import { createPostgresStore } from '../src/storage/postgres.mjs';
+import { createMemoryRepository } from '../src/storage/memory.mjs';
+import { createExecutionStore } from '../src/storage/store.mjs';
 import { bounded } from '../src/util.mjs';
 
 const stores = [['memory', options => createMemoryStore(options)],
@@ -22,6 +24,56 @@ async function open(runner, frames) {
     for (const frame of frames) await runner.appendImport(session.id, frame);
     return session;
 }
+
+for (const [name, factory] of stores) test(`${name}: completion requires the verified admission and its destination revision`, async () => {
+    const store = await factory();
+    const options = { store, namespace: `import-binding-${crypto.randomUUID()}`,
+        validators: { v: { revision: '1', validate: value => value } } };
+    const flow = { revision: '1', inputs: ['result'], validator: 'v' };
+    const runner = createRunner({ ...options, flows: { a: flow } });
+    const changed = createRunner({ ...options, flows: { a: { ...flow, revision: '2' } } });
+    const missing = createRunner({ ...options, flows: { other: flow } });
+    let session;
+    try {
+        const { taskId, frames } = await archive(runner);
+        session = await runner.openImport({ flow: 'a' });
+        const attachOriginal = () => store.completeImport(runner.namespace, session.id, taskId);
+        await assert.rejects(attachOriginal(), { code: 'INVALID_TRANSFER' });
+        for (const frame of frames) await runner.appendImport(session.id, frame);
+        await assert.rejects(attachOriginal(), { code: 'INVALID_RECORD' });
+        await assert.rejects(changed.finishImport(session.id), { code: 'REVISION_UNAVAILABLE' });
+        const imported = await runner.finishImport(session.id);
+        assert.notEqual(imported.taskId, taskId);
+        for (const other of [changed, missing]) {
+            await assert.rejects(other.finishImport(session.id), { code: 'REVISION_UNAVAILABLE' });
+        }
+        assert.equal((await runner.finishImport(session.id)).taskId, imported.taskId);
+        assert.equal((await runner.list()).items.length, 2);
+    } finally {
+        if (session) await runner.closeImport(session.id);
+        await runner.close(); await changed.close(); await missing.close(); await store.close();
+    }
+});
+
+test('a verified import without an admission identity cannot resume or create a task', async () => {
+    const raw = createMemoryRepository(); const store = createExecutionStore(raw);
+    const runner = createRunner({ store, validators: { v: { revision: '1', validate: value => value } },
+        flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
+    let session;
+    try {
+        const original = await archive(runner);
+        session = await open(runner, original.frames);
+        await raw.transaction(async tx => {
+            const owner = await tx.get('owners', session.id);
+            assert(owner.verified && owner.rootId);
+            delete owner.rootId;
+            await tx.put('owners', owner);
+        });
+        await assert.rejects(runner.finishImport(session.id), { code: 'INVALID_RECORD' });
+        assert.equal((await raw.transaction(tx => tx.get('owners', session.id))).rootId, undefined);
+        assert.deepEqual((await runner.list()).items.map(item => item.taskId), [original.taskId]);
+    } finally { if (session) await runner.closeImport(session.id); await runner.close(); await store.close(); }
+});
 
 for (const [name, factory] of stores) test(`${name}: live import sessions retain one execution across finish failures and retention`, async () => {
     const store = await factory({ retentionMs: 1, dedupeMs: 1 }); let fail = true;

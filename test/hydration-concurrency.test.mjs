@@ -13,7 +13,7 @@ async function concurrentEvidence(table, operation) {
     const wrapped = role => ({ async connect() {
         const client = await pool.connect();
         return { release: () => client.release(), async query(sql, parameters) {
-            const metadata = armed && sql.startsWith(`SELECT value,data FROM dbc3_${table} WHERE id=$1`);
+            const metadata = armed && sql.startsWith(`SELECT value,data FROM dbc4_${table} WHERE id=$1`);
             if (metadata && role === 'writer') writerPid = (await client.query('SELECT pg_backend_pid() AS pid')).rows[0].pid;
             const result = await client.query(sql, parameters);
             if (metadata && role === 'reader' && !readerPaused) {

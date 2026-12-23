@@ -1,8 +1,8 @@
 # Integrations and extensions
 
-Incoming/outgoing connectors handle transport. Evaluators invoke the configured decision
-operation, while policies interpret its result. See [evaluators and provider routing](EVALUATORS.md)
-for Bridge adapters, external services, saved-result validators, and route selection.
+Incoming connectors supply work to a flow. Outgoing connectors deliver its selected
+outputs. To call a decision or extraction service, choose an [evaluator](EVALUATORS.md).
+Use [policies](POLICIES.md) to interpret results and decide which outputs to send.
 
 ## Outgoing contracts
 
@@ -11,6 +11,12 @@ An outgoing connector declares `name`, immutable `revision`, `capabilities`, and
 `taskId`, an `eventId` set to the same value, and the configured `destination` and
 `encoding`. Retries reuse the `deliveryId` and `idempotencyKey`. Each send attempt
 gets a fresh `attemptId`.
+
+Set `capabilities.direction` to `outgoing` or `both`, declare a `portable` or `node`
+runtime, and specify the acknowledgement behavior. Use booleans for the optional
+`idempotent`, `local` and `ordered` flags. Automatic retries after an uncertain
+outcome require both `idempotent: true` and `retry.ambiguous: 'retry'`. A local
+connector requires a placement label on each connection.
 
 The receipt status is `acknowledged`, `submitted`, or `unknown`. The optional
 `completion.status` reports downstream work as `untracked`, `pending`, `completed`,
@@ -92,6 +98,11 @@ client remains open. Calls that ignore cancellation can still have uncertain ext
 MCP retains at most 1 MiB of tool response JSON. A response that exceeds this capture budget,
 or the store's receipt budget, preserves acknowledged acceptance and tool completion with
 `responseUnavailable: true`. Chaining requires an available captured response.
+In envelope mode, a process receiver should check `schemaVersion` before acting
+on a delivery. The [example receiver](../examples/process-receiver.mjs) accepts
+schema 4 and exits without acknowledging an unsupported or missing version.
+Payload mode sends only the application value.
+
 Process connectors checkpoint an acknowledged protocol reply, or exit 0 with a valid JSON
 response, before retaining the full reply. A store receipt-budget failure preserves confirmed
 acceptance and known completion with `responseUnavailable: true`. Unknown/submitted receipts,
@@ -196,8 +207,9 @@ MCP advertises explicit tool argument schemas for submit, run, preview, reads, a
 Schemas require exactly one matching input form, accept JSON validation contexts, and expose
 options for the specific operation. Redelivery and import require an explicit destination flow.
 When administration is enabled, `connectors_resolveEvaluation` requires a nonblank reason
-and a `result` for `status: 'succeeded'`. The tool accepts `null` as a recovered result
-if the configured validator accepts it.
+for either outcome. For `status: 'succeeded'`, supply a `result` that passes the
+[original validation contract](ARCHITECTURE.md#state-and-recovery), including when
+the recovered value is `null`. A confirmed failure needs no result.
 MCP server factories validate the runner and the permitted flow list before listening or connecting
 stdio. Flow entries must be unique, nonempty names available in the runner. HTTP handlers and
 direct MCP servers capture their permission settings and flow lists at construction; later
@@ -233,10 +245,41 @@ delivery key is inserted into that tool argument. The receiving tool must honor 
 
 ## Store extension contracts
 
-Custom execution stores implement schema-v3 metadata/data separation, leased snapshots, paged
-inspection, and framed transfer operations declared by `ExecutionStore`. The runner requires
-`schemaVersion: 3`, `dataParts: true`, and `snapshots: true` capabilities. Snapshot ownership
-must survive live record changes and retirement; expiry/cleanup must preserve other owners.
+Custom execution stores implement schema-v4 metadata/data separation, leased snapshots, paged
+inspection, and framed transfer operations declared by `ExecutionStore`. Set
+`schemaVersion` to `4` and `dataParts`, `snapshots`, `atomicDeduplication` and `fencing`
+to `true`. Declare `durable` and `distributed` as booleans. A runner and its store
+must advertise the same capabilities. `createRunner` checks the store before returning.
+
+For metadata reads, return `task.errors.stats` with three nonnegative integer counts.
+`count` includes all diagnostics, `evaluation` counts evaluation errors, and
+`requiredOther` counts nonoptional errors outside delivery. A required evaluation
+error contributes to both subtotals. Use zeroes for an empty history. Return the
+diagnostic array for hydrated reads.
+
+Preserve each task's `schemaVersion: 4`, `id`, `rootId`, `plan` and `lineage` across admission,
+reads, claims, updates and snapshots. The lineage records the root ID, depth,
+inherited `maxDepth` and `maxExecutions`, parent ID and ancestor path.
+Neither limit may exceed the corresponding value in the saved plan.
+A root has its own ID as `rootId`, a null parent and an empty path.
+Hydrated reads return one ancestor ID per level, from the root to the parent.
+
+At admission, check that each job matches its task ID, namespace, flow and
+runtime revision. In `commit(claim, update)`, the claim selects the job.
+Omit `id` from `update.job`.
+Each entry in `update.jobs` must supply the ID of a delivery on the same execution
+that is eligible for planning. Preserve the namespace, task identity, flow,
+revision and delivery routing across worker updates. Reject invalid updates atomically.
+
+Return `schemaVersion: 4` on snapshot and
+import leases, their descriptions and both forms of `importedTask` results,
+including a completed import. Preserve the destination flow and runtime revision
+in both results. Bind `completeImport` to the verified session's admission key
+and destination. Matching sessions can share one admitted task.
+
+Begin every export with a schema 4 header. Validate the header before advancing
+an import session. Snapshot ownership
+must survive live record changes and retirement. Cleanup must preserve other owners.
 Hydrated reads must retain the selected metadata version's value ownership until all data
 has been read. Concurrent evidence replacement and collection must not invalidate a read.
 Make `closeSnapshot` and `closeImport` idempotent. The runner can retry these operations
@@ -252,27 +295,47 @@ Custom execution stores implement `dueAggregates(namespace, runtimeRevision?)` w
 filtering before the page limit. Due scans must progress across calls and wrap, including when
 a full page remains un-emitted; retention must likewise progress past pinned groups. Built-in
 stores use persisted cursors, with due-scan cursors pruned after ten minutes of inactivity.
-Merged candidate pages retain the store's native ordering so cursor comparisons use the same collation.
-An `aggregate` update callback is synchronous and pure; an optimistic conflict may
-invoke it again. It may return `null` to leave the record unchanged; the operation then returns `null`. PostgreSQL startup skips existing index DDL
-and retries transient schema deadlocks so opening another store can coexist with active workers.
-Opening an already-current SQLite store checks its metadata through reads, allowing existing
-writers in the same process to resume without waiting for an unnecessary schema write lock.
-Custom stores must preserve current-attempt acceptance checkpoints during recovery, cancellation
-and terminal settlement. Cancellation must serialize with child admission and retain an existing
-child link. Flow quotas count active jobs across kinds, and named aggregation quotas count retained
-groups across revisions. `/testing` store conformance checks acceptance recovery, concurrent flow
-claims, unprepared-retry rejection and rule quota isolation in addition to admission deduplication
-and shared visibility.
-Custom stores must reject retry without a prepared payload, retain attempt history when clearing
-an acknowledged delivery's current error, and serialize aggregation updates with retirement.
-Claims must validate placement arrays and match labels exactly. Pause operations reject invalid
-targets before writing controls; destination pauses apply only to jobs with a destination.
-The store conformance check exercises these placement and pause boundaries.
+Use the same ordering for pages and cursor comparisons. Keep `aggregate`
+update callbacks synchronous and free of side effects because a conflict can
+cause another invocation. If the callback returns `null`, the store leaves the
+record unchanged and the operation returns `null`.
+
+Set `includeRecoverable` explicitly when calling `pendingJobs`. Use `false` to
+count unsettled jobs only. During service reload,
+`pendingJobs(namespace, revision, { includeRecoverable: true })`
+must count unsettled jobs and failed deliveries that still allow a retry or
+chain reconciliation. Read both groups consistently so a concurrent retry
+cannot cause a worker to retire while it still has work.
+
+Implement `releaseClaim(claim)` to restore an undispatched job to its original
+queue state and release its unused rate reservation atomically. Return `false`
+without modifying the job if the claim is stale or dispatch has started.
+
+When implementing a store, preserve these guarantees across concurrent workers.
+
+- Keep acceptance checkpoints through cancellation, recovery and settlement.
+  Clear the current error on acknowledgement and retain the attempt history.
+  Reject retries without a prepared payload.
+- Serialize cancellation with child admission and retain any existing child link.
+  Coordinate aggregation updates with retirement.
+- Count active jobs of all kinds toward flow quotas. Count retained groups across
+  revisions toward each named aggregation quota.
+- Validate worker placement arrays and match labels exactly. Reject invalid
+  pause targets before writing controls. A destination pause affects only jobs
+  assigned to that destination.
+
+For database-backed stores, coordinate flow claims before locking individual jobs
+and recheck eligibility under the lock. The built-in PostgreSQL store uses
+[row locks](https://www.postgresql.org/docs/18/explicit-locking.html) to keep
+referenced values available during reads and cleanup. Transactions linking a
+value to a record hold a `FOR KEY SHARE` lock on that value. Cleanup locks
+one unreferenced value exclusively at a time. See
+[execution ownership](ARCHITECTURE.md#identity-and-authority) and
+[storage limits](DATA.md#limits-and-storage).
 
 ## Live
 
-`attachLiveController` observes an existing public controller or constructs one from an
+`attachLiveController` observes an existing Decision Bridge controller or constructs one from an
 application-supplied transport. Native decisions, refusals, stale/matched correlation flags,
 and event identity are preserved. Non-decision lifecycle notifications are observable without
 new evaluations. Buffers, processing, observers, and shutdown are bounded. Borrowed controllers
@@ -350,7 +413,7 @@ cutover, leaving the current service available.
 
 Graph fingerprints use JavaScript string ordering for logical module paths. Identical captured
 graphs have the same fingerprint across host locales. Keep the matching deployment code and
-configuration available for pending work across restarts and upgrades. Tasks retain their
+configuration available for pending work across restarts and configuration changes. Tasks retain their
 captured runtime identity; see [identity and authority](ARCHITECTURE.md#identity-and-authority).
 
 Each graph accepts at most 1024 local modules and 64 MiB of source. Graph capture and module
@@ -377,6 +440,15 @@ Configured extension instances retain declared metadata from prototype getters, 
 capabilities, evaluator operation and validator provenance. Local placement and operation checks
 therefore apply equally to class instances and plain objects.
 
-`/testing` exports `checkConnector` and `checkStore`. Run them against disposable test destinations
-and stores: connector checks invoke `send()`, and store checks admit and deduplicate test work.
-They supplement integration tests for recipient-specific error, cancellation, and idempotency behavior.
+## Checking a custom integration
+
+Import `checkConnector` and `checkStore` from `@fayegram-ai/decision-bridge-connectors/testing`.
+Use a disposable destination and store. Both helpers perform real operations.
+
+- `checkConnector(connector)` checks the revision and outgoing capabilities, calls
+  `send()` and validates the receipt, including any downstream completion evidence.
+- `checkStore(store)` writes tasks and checks deduplication, visibility across
+  workers, claim release, recovery queries, a result transfer, retries,
+  quotas, placement and pause behavior. Close the store when you finish.
+
+Check recipient-specific error, cancellation and idempotency behavior separately.

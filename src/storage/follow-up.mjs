@@ -22,7 +22,7 @@ export function createFollowUp(data) {
             const diagnostic = job.error ? await data.hydrate(tx, job.namespace, job.error) : {
                 code: `${job.kind.toUpperCase()}_${job.state.toUpperCase()}`, stage: job.kind,
                 message: `${job.kind === 'chain' ? 'Child admission' : job.kind === 'evaluation' ? 'Evaluation' : 'Delivery'} has no confirmed successful outcome.` };
-            // Output planning has already retained its own error, including legacy records.
+            // Output planning records its own error on the task.
             if (diagnostic.stage !== 'output-planning' && !entries.some(error => error.originJobId === job.id ||
                 uncertainEvaluation && error.stage === 'evaluation')) {
                 entries.push(await data.putSmall(tx, job.namespace,

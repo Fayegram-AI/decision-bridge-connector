@@ -14,11 +14,12 @@ async function fixture() {
     await writeFile(join(directory, 'extension.mjs'), `
         import { appendFile } from 'node:fs/promises';
         export default { apiVersion: 1, revision: '1', schema: { type: 'object' }, create({ effects }) {
-            return { revision: '1', async execute() { await appendFile(effects, 'evaluate\\n'); return { ok: true }; },
+            return { revision: '1', capabilities: { direction: 'outgoing', runtime: 'node', acknowledgement: 'accepted' },
+                async execute() { await appendFile(effects, 'evaluate\\n'); return { ok: true }; },
                 async send() { await appendFile(effects, 'deliver\\n'); return { status: 'acknowledged' }; } };
         } };
     `);
-    await writeFile(config, JSON.stringify({ schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    await writeFile(config, JSON.stringify({ schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         extensions: [{ kind: 'evaluator', name: 'fixture', module: './extension.mjs' }, { kind: 'outgoing', name: 'fixture', module: './extension.mjs' }],
         evaluators: { e: { type: 'fixture', options: { effects } } }, connectors: { sink: { type: 'fixture', options: { effects } } },
         flows: { a: { revision: '1', operation: 'extraction', inputs: ['request'], evaluator: 'e',
@@ -28,6 +29,21 @@ async function fixture() {
     const sink = () => new Writable({ write(_chunk, _encoding, callback) { callback(); } });
     return { directory, effects, config, input, sink };
 }
+
+test('CLI inspection exposes a usable destination pause key without sending', async () => {
+    const f = await fixture(); let output = '';
+    const stdout = new Writable({ write(chunk, _encoding, callback) { output += chunk; callback(); } });
+    try {
+        assert.equal(await main(['config', 'inspect', '--config', f.config], { stdout }), 0);
+        const { destinations } = JSON.parse(output);
+        const [{ destinationKey }] = destinations;
+        assert.deepEqual(destinations, [{ flow: 'a', connectionId: 'out', destinationKey }]);
+        const file = join(f.directory, 'destination.json');
+        await writeFile(file, JSON.stringify({ type: 'destination' }));
+        assert.equal(await main(['pause', destinationKey, '--config', f.config, '--options', file], { stdout }), 0);
+        await assert.rejects(access(f.effects), { code: 'ENOENT' });
+    } finally { await rm(f.directory, { recursive: true, force: true }); }
+});
 
 test('invalid CLI reply choices cannot invoke inference or outgoing effects', async () => {
     const f = await fixture();

@@ -1,6 +1,6 @@
 {
     "$schema": "http://json-schema.org/draft-07/schema#",
-    "$id": "https://fayegram.ai/decision-bridge-connectors/config-v3.schema.json",
+    "$id": "https://fayegram.ai/decision-bridge-connectors/config-v4.schema.json",
     "title": "Decision Bridge Connectors configuration",
     "type": "object",
     "additionalProperties": false,
@@ -10,7 +10,7 @@
     ],
     "properties": {
         "schemaVersion": {
-            "const": 3
+            "const": 4
         },
         "namespace": {
             "$ref": "#/definitions/identifier"

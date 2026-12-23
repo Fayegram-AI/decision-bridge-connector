@@ -120,7 +120,7 @@ test('preview validation and policy callbacks participate in graceful and forced
         const wait = async value => { entered.resolve(); await release.promise; return value; };
         const options = configuration(store);
         if (phase === 'validation') options.validators.v.validate = wait;
-        else { options.policies = { p: { revision: '1', execute: () => wait({ status: 'accepted' }) } };
+                else { options.policies = { p: { revision: '1', execute: () => wait({ status: 'accepted', reasons: [], policyRevision: '1' }) } };
             options.flows.a.policies = { p: { type: 'module', name: 'p' } }; }
         const runner = createRunner(options);
         try {

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, lstatSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { assert, delay } from '../util.mjs';
-import { COLUMNS, orderSql, querySql, rowValues, readRow, schemaSql, tableName } from './repository.mjs';
+import { COLUMNS, TABLE_PREFIX, orderSql, querySql, rowValues, readRow, schemaSql, tableName } from './repository.mjs';
 import { createExecutionStore } from './store.mjs';
 import { storeLimits } from './limits.mjs';
 
@@ -10,10 +10,9 @@ const queues = new Map();
 
 /** Current stores reopen through reads, allowing an existing writer to resume. */
 function initializeSchema(db) {
-    assert(!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'dbc[12]_*' LIMIT 1").get(),
-        'Unsupported saved schema. Use a fresh schema-v3 database; existing state was preserved.', 'UNSUPPORTED_SCHEMA');
     const statements = schemaSql('sqlite');
-    const existing = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table','index')").all().map(row => row.name));
+    const objects = db.prepare("SELECT name FROM sqlite_schema WHERE type IN ('table','index') AND name GLOB ?");
+    const existing = new Set(objects.all(`${TABLE_PREFIX}_*`).map(row => row.name));
     const missing = statements.filter(sql => !existing.has(sql.split(' ')[5]));
     if (!missing.length) return;
     db.exec('BEGIN IMMEDIATE');
@@ -34,8 +33,6 @@ export function createSQLiteStore(filename, options = {}) {
     }
     const db = new DatabaseSync(path);
     try {
-        assert(!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name GLOB 'dbc[12]_*' LIMIT 1").get(),
-            'Unsupported saved schema. Use a fresh schema-v3 database; existing state was preserved.', 'UNSUPPORTED_SCHEMA');
         db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
         initializeSchema(db);
         // Busy waits must yield the event loop so independent leases can renew.

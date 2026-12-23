@@ -1,3 +1,4 @@
+import { assertOutgoingCapabilities, assertExecutionTask } from '../contracts.mjs';
 import { abortError, assert, bounded, id, publicError, snapshot } from '../util.mjs';
 import { directCloudflarePreflight } from '../operations.mjs';
 import { planOutputs } from './planning.mjs';
@@ -37,6 +38,14 @@ async function evaluate(task, job, { store, options, signal }) {
     return { task: updated };
 }
 
+/** A fresh read from a custom store has its own task metadata. */
+async function planningRecord(store, task) {
+    const record = await store.get(task.id, task.namespace, { jobData: false });
+    assertExecutionTask(record?.task, { hydrated: true });
+    assert(Array.isArray(record.jobs), 'Planning requires the current jobs.', 'INVALID_RECORD');
+    return record;
+}
+
 /** Execute a lease with renewal. External effects are always outside store transactions. */
 export async function executeClaim(claim, { store, options, signal, onEvent, chain }) {
     const { job } = claim;
@@ -53,14 +62,20 @@ export async function executeClaim(claim, { store, options, signal, onEvent, cha
     }, Math.max(10, Math.floor(store.limits.leaseMs / 3)));
     try {
         if (job.kind === 'failure') {
-            const record = await store.get(task.id, task.namespace, { jobData: false });
-            const planned = await planOutputs(record.task, options, { failureOnly: true, signal: combined, maxBytes: store.limits.maxBytes });
-            planned.jobs = planned.jobs.filter(update => ['blocked', 'skipped'].includes(record.jobs.find(item => item.id === update.id)?.state));
+            let record;
+            try { record = await planningRecord(store, task); }
+            catch (error) {
+                // No output handler has run. Return this unstarted job to its queue.
+                await store.releaseClaim(job);
+                throw error;
+            }
+            const planned = await planOutputs(record.task, options, { failureOnly: true, currentJobs: record.jobs,
+                signal: combined, maxBytes: store.limits.maxBytes });
             await store.commit(job, { ...planned, job: { state: 'acknowledged' } });
         } else if (job.kind === 'chain') {
             await executeChain(task, job, { store, chain, signal: combined });
         } else if (job.kind === 'evaluation') {
-            // Older stores could requeue a reconciliation without recording either outcome.
+            // A reconciliation must provide evidence before another evaluation can run.
             if ((job.stage === 'reconciled' || Object.hasOwn(job, 'resolution')) && task.result === undefined &&
                 !task.errors.some(error => error.stage === 'evaluation')) {
                 const error = { code: 'INVALID_RESOLUTION', message: 'Recovered evaluation has no result or failure evidence.',
@@ -74,7 +89,6 @@ export async function executeClaim(claim, { store, options, signal, onEvent, cha
                 if (Object.hasOwn(outcome, 'error')) {
                     const { error } = outcome;
                     const failure = publicError(error, 'evaluation');
-                    if (failure.code === 'STALE_LEASE') throw error;
                     // Once invoked, a code cannot prove that the provider did not act.
                     // Explicit definite rejection also applies to timeout/abort errors.
                     const unknown = Boolean(outcome.invoked) && failure.ambiguous !== false;
@@ -83,14 +97,13 @@ export async function executeClaim(claim, { store, options, signal, onEvent, cha
                     if (unknown) return;
                 } else task = outcome.task;
             }
-            const planned = await planOutputs(task, options, { signal: combined, maxBytes: store.limits.maxBytes });
-            const current = await store.get(task.id, task.namespace, { jobData: false });
-            planned.jobs = planned.jobs.filter(update => current.jobs.find(item => item.id === update.id)?.state === 'blocked');
+            const current = await planningRecord(store, task);
+            const planned = await planOutputs(task, options, { currentJobs: current.jobs, signal: combined, maxBytes: store.limits.maxBytes });
             await store.commit(job, { ...planned, job: { state: 'acknowledged', stage: 'planned', token: null, leaseUntil: null } });
             await onEvent?.({ type: 'evaluation.settled', taskId: task.id, flow: task.flow,
                 durationMs: Date.now() - task.createdAt, status: task.result !== undefined ? 'succeeded' : 'failed' });
         } else {
-            // Older pending records may have been retried after planning failed. Never dispatch unvalidated output.
+            // A failed plan must never dispatch an unvalidated payload.
             if (!Object.hasOwn(job, 'payload')) {
                 const ambiguous = unconfirmedAcceptance(job);
                 await store.commit(job, { job: { state: ambiguous ? 'unknown' : 'failed', stage: 'prepared', token: null, leaseUntil: null,
@@ -98,8 +111,13 @@ export async function executeClaim(claim, { store, options, signal, onEvent, cha
                 return;
             }
             const connector = registeredEntry(options.connectors, job.plan.connector);
-            if (connector?.revision !== job.plan.connectorRevision || typeof connector.send !== 'function') {
-                await store.commit(job, { job: { state: 'held', error: { code: 'REVISION_UNAVAILABLE', message: 'Connector revision is unavailable.' } } });
+            try {
+                assert(connector?.revision === job.plan.connectorRevision && typeof connector.send === 'function',
+                    'Connector revision is unavailable.', 'REVISION_UNAVAILABLE');
+                // An embedded registry can change after the flow was compiled.
+                assertOutgoingCapabilities(connector.capabilities, job.plan);
+            } catch (error) {
+                await store.commit(job, { job: { state: 'held', error: publicError(error, 'delivery') } });
                 return;
             }
             const attempt = { id: id('attempt'), status: 'in_flight', startedAt: Date.now() };

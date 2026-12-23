@@ -81,7 +81,7 @@ test('PostgreSQL retention cannot erase a retry or a replacement aggregation win
         return { release: () => client.release(), async query(sql, parameters) {
             if (typeof sql === 'string' && sql.includes('CREATE INDEX')) indexDdl++;
             const result = await client.query(sql, parameters);
-            if (intercept && typeof sql === 'string' && sql.startsWith(`SELECT value,data FROM dbc3_${intercept.table} WHERE`) && sql.includes('expiresAt')) {
+            if (intercept && typeof sql === 'string' && sql.startsWith(`SELECT value,data FROM dbc4_${intercept.table} WHERE`) && sql.includes('expiresAt')) {
                 const hook = intercept; intercept = null; hook.entered.resolve(); await hook.release.promise;
             }
             return result;

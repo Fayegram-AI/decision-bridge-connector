@@ -21,7 +21,7 @@ test('CLI interruption cancels derived validation before creating another execut
         return value;
     } };
 } };`);
-        const configuration = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+        const configuration = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
             extensions: [{ kind: 'validator', name: 'interruptible', module: './validator.mjs' }],
             validators: { v: { type: 'interruptible' } },
             flows: { a: { revision: '1', inputs: ['result'], validator: 'v', timeoutMs: 30000 } } };

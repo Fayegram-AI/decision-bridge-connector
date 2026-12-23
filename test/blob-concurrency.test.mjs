@@ -12,7 +12,7 @@ test('PostgreSQL concurrent planning and delivery share immutable blobs without 
         const client = await pool.connect(); return { release: () => client.release(), async query(sql, parameters) {
             let result;
             try { result = await client.query(sql, parameters); } catch (error) { if (error.code === '40P01') deadlocks++; throw error; }
-            if (observe && !paused.has(role) && sql.startsWith('SELECT value,data FROM dbc3_blobs WHERE id=$1') && /FOR (UPDATE|KEY SHARE)$/.test(sql) &&
+            if (observe && !paused.has(role) && sql.startsWith('SELECT value,data FROM dbc4_blobs WHERE id=$1') && /FOR (UPDATE|KEY SHARE)$/.test(sql) &&
                 parameters[0] === (role === 'planning' ? rootBlob : connectionBlob)) {
                 paused.add(role);
                 (role === 'planning' ? planningHeld : deliveryHeld).resolve();

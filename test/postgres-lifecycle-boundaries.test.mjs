@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -48,7 +49,7 @@ for (const filtered of [false, true]) test(`PostgreSQL ${filtered ? 'filtered' :
         failure = await createPostgresStore({ pool: wrap('failure') });
         const taskId = `task-${namespace}`;
         const common = { namespace, taskId, flow: 'a', state: 'pending', runAt: 0, priority: 0, required: 1, attempts: [] };
-        await delivery.admit({ id: taskId, namespace, rootId: taskId, flow: 'a', state: 'active', plan: { concurrency: 4, maxExecutions: 10 } }, [
+        await delivery.admit({ ...rootTask(taskId, { concurrency: 4, maxExecutions: 10 }), namespace, flow: 'a', state: 'active' }, [
             { ...common, id: `${taskId}:delivery`, kind: 'delivery', stage: 'prepared', expiresAt: 0, destination: 'sink', plan: { when: 'always', dependsOn: [] } },
             { ...common, id: `${taskId}:failure`, kind: 'failure', plan: {} },
         ]);
@@ -76,7 +77,7 @@ test('PostgreSQL claims revalidate cancellation after waiting for a flow gate', 
             } };
         } } });
         const taskId = `task-${namespace}`;
-        await store.admit({ id: taskId, namespace, rootId: taskId, flow: 'a', state: 'active', plan: { concurrency: 1, maxExecutions: 10 } }, [
+        await store.admit({ ...rootTask(taskId, { concurrency: 1, maxExecutions: 10 }), namespace, flow: 'a', state: 'active' }, [
             { id: `${taskId}:evaluation`, taskId, namespace, flow: 'a', kind: 'evaluation', state: 'pending', runAt: 0, priority: 0, required: 1 },
         ]);
         await held.query('BEGIN'); await held.query('SELECT pg_advisory_xact_lock(hashtext($1))', [gate]);
@@ -93,7 +94,7 @@ test('PostgreSQL cancellation waits for a locked invocation marker and fences it
     const { Pool } = await import('pg'); const pool = new Pool({ connectionString: process.env.DBC_POSTGRES_URL, statement_timeout: 10000 });
     const entered = Promise.withResolvers(); const release = Promise.withResolvers(); let blockedId;
     const store = await createPostgresStore({ pool: interceptedPool(pool,
-        (sql, args) => sql.includes('FROM dbc3_jobs WHERE id=$1 FOR UPDATE') && args[0] === blockedId, entered, release) });
+        (sql, args) => sql.includes('FROM dbc4_jobs WHERE id=$1 FOR UPDATE') && args[0] === blockedId, entered, release) });
     const runner = createRunner({ store, namespace: `locked-cancel-${crypto.randomUUID()}`,
         validators: { v: { revision: '1', validate: value => value } }, connectors: { sink: createCallbackConnector(async () => ({ status: 'acknowledged' })) },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v', connections: ['first', 'second'].map(id => ({ id, connector: 'sink', when: 'always', payload: 'raw-result' })) } } });
@@ -119,7 +120,7 @@ test('PostgreSQL internal admission locks its owning group against concurrent se
     const { Pool } = await import('pg'); const pool = new Pool({ connectionString: process.env.DBC_POSTGRES_URL, statement_timeout: 10000 });
     const entered = Promise.withResolvers(); const release = Promise.withResolvers(); let intercept = false;
     const store = await createPostgresStore({ pool: interceptedPool(pool,
-        sql => intercept && sql.includes('FROM dbc3_aggregates WHERE id=$1 FOR UPDATE'), entered, release) });
+        sql => intercept && sql.includes('FROM dbc4_aggregates WHERE id=$1 FOR UPDATE'), entered, release) });
     const runner = createRunner({ store, namespace: `locked-owner-${crypto.randomUUID()}`,
         evaluators: { e: { revision: '1', execute: async value => value } },
         flows: { a: { revision: '1', inputs: ['event'], evaluator: 'e', template: { $path: '$' } } } });
@@ -168,7 +169,7 @@ test('failed owned PostgreSQL setup releases its pool without leaving an idle so
         const schema = 'dbc_setup_' + crypto.randomUUID().replaceAll('-', '');
         try {
             await admin.query('CREATE SCHEMA ' + schema);
-            await admin.query('CREATE TABLE ' + schema + '.dbc3_tasks (id TEXT PRIMARY KEY)');
+            await admin.query('CREATE TABLE ' + schema + '.dbc4_tasks (id TEXT PRIMARY KEY)');
             const url = new URL(process.env.DBC_POSTGRES_URL); url.searchParams.set('options', '-c search_path=' + schema);
             let rejected = false;
             try { await createPostgresStore({ connectionString: url.href }); } catch { rejected = true; }

@@ -63,7 +63,7 @@ test('permanent mapping failures quarantine while storage capacity remains recov
 
 test('equivalent worker generations and retired ingress roles do not retain current work', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-reap-equivalent-'));
-    const config = (role, revision = '1') => ({ schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const config = (role, revision = '1') => ({ schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         host: { role, pollMs: 5 }, validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision, inputs: ['result'], validator: 'v' } } });
     let service;
@@ -115,7 +115,7 @@ test('the first aggregate event establishes its window despite elapsed clock tic
 
 test('generation retirement preserves a worker for an actual required placement', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-placement-retention-'));
-    const config = placements => ({ schemaVersion: 3, placements, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'worker' },
+    const config = placements => ({ schemaVersion: 4, placements, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'worker' },
         validators: { v: { type: 'schema', options: { schema: {} } } }, connectors: { sink: { type: 'http', options: { url: 'http://127.0.0.1:1' } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v', connections: [{ id: 'out', connector: 'sink', placement: 'dedicated', when: 'always', payload: 'raw-result' }] } } });
     const service = await createService(config(['dedicated']), { baseDir: directory });

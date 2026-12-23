@@ -19,7 +19,7 @@ export default { apiVersion: 1, revision: '1', schema: { type: 'object' }, creat
     return { start() { active = true; state.active++; state.starts++; },
         close() { if (active) { active = false; state.active--; state.closes++; } } };
 } };`);
-        const config = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+        const config = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
             host: { role: 'ingress' }, extensions: [{ kind: 'incoming', name: 'tracked', module: './source.mjs' }],
             incoming: { source: { type: 'tracked' } }, validators: { v: { type: 'schema', options: { schema: {} } } },
             flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };

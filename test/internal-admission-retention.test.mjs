@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createMemoryStore, createCallbackConnector, createDurableAggregator } from '../src/index.mjs';
@@ -6,6 +7,19 @@ import { createRunner } from './helpers/runner.mjs';
 import { createSQLiteStore } from '../src/storage/sqlite.mjs';
 import { createPostgresStore } from '../src/storage/postgres.mjs';
 import { bounded } from '../src/util.mjs';
+
+test('replaying aggregate admission cannot add ownership to an existing task', async () => {
+    const store = createMemoryStore();
+    const task = { ...rootTask('t'), namespace: 'default', flow: 'a', state: 'active',
+        source: 'aggregate', fingerprint: 'same-input' };
+    try {
+        await store.admit(task, [], 'dedup');
+        await store.aggregate(task.namespace, 'group', () => ({ aggregateId: 'g', state: 'complete', emitted: false }));
+        const admissionOwner = { kind: 'aggregate', key: 'group', aggregateId: 'g' };
+        await assert.rejects(store.admit({ ...task, admissionOwner }, [], 'dedup'), { code: 'INVALID_RECORD' });
+        assert.equal((await store.get(task.id, task.namespace)).task.admissionOwner, undefined);
+    } finally { await store.close(); }
+});
 
 const stores = [['memory', options => createMemoryStore(options)], ['sqlite', options => createSQLiteStore(':memory:', options)],
     ...(process.env.DBC_POSTGRES_URL ? [['postgres', options => createPostgresStore({ connectionString: process.env.DBC_POSTGRES_URL, ...options })]] : [])];
@@ -104,8 +118,8 @@ for (const [name, factory] of stores) test(`${name}: retained admissions cannot 
         // Populate complete domain records directly; no provider or delivery work is involved.
         for (let index = 0; index <= 100; index++) {
             const taskId = `${namespace}:${String(index).padStart(3, '0')}`;
-            await store.admit({ id: taskId, namespace, source: 'aggregate:one', rootId: taskId, flow: 'a', state: 'complete', expiresAt: 0,
-                lineage: { rootId: taskId, depth: 0, path: [] }, input: { idempotencyKey: taskId }, fingerprint: taskId, plan: { maxExecutions: 1 },
+            await store.admit({ ...rootTask(taskId), namespace, source: 'aggregate:one', flow: 'a', state: 'complete', expiresAt: 0,
+                input: { idempotencyKey: taskId }, fingerprint: taskId,
                 ...(index < 100 ? { admissionOwner: { kind: 'aggregate', key: 'owner', aggregateId: owner.aggregateId } } : {}),
             }, [], taskId);
         }

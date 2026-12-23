@@ -49,22 +49,26 @@ try {
     assert.equal(manifest.version, expected.version, 'Installed package version differs from the checkout.');
     const corePackage = '@fayegram-ai/decision-bridge';
     const expectedCore = expected.dependencies[corePackage];
-    assert.equal(manifest.dependencies?.[corePackage], expectedCore, 'Packaged Core dependency differs from the checkout.');
+    assert.equal(manifest.dependencies?.[corePackage], expectedCore, 'The packaged Decision Bridge dependency differs from the source manifest.');
     const installedCore = JSON.parse(await readFile(join(consumer, 'node_modules', corePackage, 'package.json'), 'utf8'));
-    assert.equal(installedCore.version, expectedCore, 'Incorrect core dependency installed.');
+    assert.equal(installedCore.version, expectedCore, 'The installed Decision Bridge version differs from the package dependency.');
     const resolveCore = cwd => command(process.execPath,
         ['--input-type=module', '-e', `console.log(import.meta.resolve(${JSON.stringify(corePackage)}));`], cwd).trim();
-    assert.equal(resolveCore(installed), resolveCore(consumer), 'The Connector and consumer must resolve the same Core instance.');
+    assert.equal(resolveCore(installed), resolveCore(consumer), 'The Connector and application must resolve the same Decision Bridge module.');
     await writeFile(join(consumer, 'core-boundary.mjs'), coreScenario);
     console.log(command(process.execPath, ['core-boundary.mjs'], consumer).trim());
-    // Resolve public imports from the fresh installation. Old records stay outside the package.
-    const upgradeTest = 'cloudflare-extraction-upgrade.test.mjs';
-    const consumerTests = [upgradeTest, 'http-delivery.test.mjs'];
+    // Use the development compiler, but resolve the public declarations from the consumer.
+    await cp(join(root, 'test', 'package-types.mts'), join(consumer, 'package-types.mts'));
+    const { compilerOptions } = JSON.parse(await readFile(join(root, 'tsconfig.json'), 'utf8'));
+    await writeFile(join(consumer, 'tsconfig.json'), JSON.stringify({
+        compilerOptions: { ...compilerOptions, typeRoots: [join(root, 'node_modules', '@types')] },
+        files: ['package-types.mts'],
+    }));
+    command(process.execPath, [join(root, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.json'], consumer);
+    console.log('Installed public TypeScript declarations passed.');
+    // Resolve public imports from the fresh installation.
+    const consumerTests = ['cloudflare-extraction-upgrade.test.mjs', 'model-upgrade.test.mjs', 'http-delivery.test.mjs'];
     for (const file of consumerTests) await cp(join(root, 'test', file), join(consumer, file));
-    await mkdir(join(consumer, 'fixtures'));
-    for (const file of ['clairic-core-0.1.8-queue.json', 'clairic-core-0.1.8.ndjson']) {
-        await cp(join(root, 'test', 'fixtures', file), join(consumer, 'fixtures', file));
-    }
     console.log(command(process.execPath, ['--test', '--test-reporter=spec', ...consumerTests], consumer).trim());
     // Inspect installed bytes even when an explicit archive bypasses the initial pack step.
     const shipped = await inventory(installed);
@@ -78,6 +82,19 @@ try {
         command(process.execPath, ['--input-type=module', '-e', `await import(${JSON.stringify(specifier)});`], consumer);
     }
     const examples = join(consumer, 'examples'); await cp(join(installed, 'examples'), examples, { recursive: true });
+    for (const schemaVersion of [undefined, '4', 4]) {
+        const input = JSON.stringify({ schemaVersion, payload: 1, deliveryId: 'example' });
+        const result = spawnSync(process.execPath, [join(examples, 'process-receiver.mjs')],
+            { input, encoding: 'utf8', cwd: consumer, timeout: 10000 });
+        if (schemaVersion === 4) {
+            assert.equal(result.status, 0, result.stderr);
+            assert.equal(JSON.parse(result.stdout).status, 'acknowledged');
+        } else {
+            assert.equal(result.status, 1);
+            assert.match(result.stderr, /Unsupported process envelope schema/);
+            assert.equal(result.stdout, '');
+        }
+    }
     const bin = join(installed, 'bin/decision-bridge-connectors.mjs'); const config = join(examples, 'offline.config.json');
     assert.equal(command(process.execPath, [bin, '--version'], consumer).trim(), manifest.version);
     command(process.execPath, [bin, 'config', 'inspect', '--config', config], consumer);
@@ -112,7 +129,7 @@ try {
     const repacked = JSON.parse(command(npm, ['pack', '--dry-run', '--ignore-scripts', '--json'], installed));
     const repack = (Array.isArray(repacked) ? repacked : Object.values(repacked))[0];
     assert.deepEqual(repack.files.map(file => file.path).sort(), shipped, 'Example execution or local settings changed package contents.');
-    console.log('Installed package: exports, optional isolation, CLI submit persistence, existing results, policies, files, JSONL and used-checkout package boundaries passed.');
+    console.log('Installed package checks passed for exports, optional dependencies, CLI persistence, saved results, policies, files, JSONL and repacking.');
 } finally {
     await rm(temporary, { recursive: true, force: true });
     for (const [index, file] of ['package.json', 'package-lock.json'].entries()) assert.equal(await readFile(file, 'utf8'), original[index]);

@@ -1,5 +1,5 @@
 {
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "namespace": "review-service",
     "store": { "type": "postgres", "options": { "connectionString": { "$env": "DATABASE_URL" } } },
     "limits": { "evaluationConcurrency": 8, "deliveryConcurrency": 16, "optionalConcurrency": 4, "perDestination": 4 },

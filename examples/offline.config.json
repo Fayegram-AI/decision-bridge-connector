@@ -1,5 +1,5 @@
 {
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "placements": ["local"],
     "store": { "type": "sqlite", "options": { "path": "./state.sqlite" } },
     "extensions": [{ "kind": "evaluator", "name": "offline", "module": "./offline-extension.mjs" }],

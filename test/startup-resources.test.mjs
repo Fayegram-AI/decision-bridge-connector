@@ -6,7 +6,7 @@ import { createConfiguredRedisConnector } from '../src/node/redis-connector.mjs'
 import { createHost } from '../src/node/host.mjs';
 import { createResourceOwner } from '../src/node/resources.mjs';
 
-const configuration = { schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
+const configuration = { schemaVersion: 4, validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
 
 test('configured aggregation bindings reject inherited target flow names at startup', async () => {

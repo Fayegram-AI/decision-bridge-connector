@@ -1,5 +1,5 @@
 {
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "placements": ["local"],
     "store": { "type": "sqlite", "options": { "path": "./http.sqlite" } },
     "validators": { "evidence": { "type": "schema", "options": { "schema": { "type": "object", "required": ["caseId"], "properties": { "caseId": { "type": "string" } } } } } },

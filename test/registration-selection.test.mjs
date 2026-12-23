@@ -92,7 +92,7 @@ test('configured extension types cannot resolve absent or non-string selectors',
     };
     for (const selector of [undefined, null, 0, false, {}]) assert.throws(() => registry().get('validator', selector), { code: 'CONFIGURATION_ERROR' });
     assert.throws(() => registry().get('invalid-kind', 'undefined'), { code: 'CONFIGURATION_ERROR' });
-    const config = descriptor => ({ schemaVersion: 3, validators: { v: descriptor }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
+    const config = descriptor => ({ schemaVersion: 4, validators: { v: descriptor }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
     for (const descriptor of [{}, { type: null }, { type: 0 }])
         await assert.rejects(createConfiguredRunner(config(descriptor), { registry: registry() }), { code: 'CONFIGURATION_ERROR' });
     assert.equal(factories, 0);

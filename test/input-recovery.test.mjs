@@ -25,8 +25,9 @@ test('spool recovery and rejection preserve a newer file with the same name', { 
                 iterator = createSpoolSource({ directory, flow: 'a', inputMode: 'result', leaseMs: 30, pollMs: 1 }).open({ signal: controller.signal });
             } else {
                 await mkdir(join(directory, '.processing'));
-                const claim = join(directory, '.processing', 'event.json~old');
-                await writeFile(claim, '1'); await utimes(claim, new Date(0), new Date(0));
+                const claim = join(directory, '.processing', 'claim_abc');
+                await mkdir(claim);
+                await writeFile(join(claim, 'event.json'), '1'); await utimes(claim, new Date(0), new Date(0));
                 await writeFile(join(directory, 'event.json'), '2');
             }
             const newer = (await iterator.next()).value;

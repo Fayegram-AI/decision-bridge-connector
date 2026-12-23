@@ -25,12 +25,13 @@ async function persistentRunner() {
     } };
 }
 
-for (const mode of ['throws', 'unknown', 'failed']) test(`SDK source reports ${mode} replies without acknowledging completed consumption`, async () => {
+for (const mode of ['throws', 'unknown', 'failed', 'malformed']) test(`SDK source reports ${mode} replies without acknowledging completed consumption`, async () => {
     const runner = createRunner(configuration); const outcomes = []; let acknowledgements = 0;
     const message = { input,
         reply(_report, { signal }) {
             assert.equal(this, message); assert(signal instanceof AbortSignal);
             if (mode === 'throws') throw new ConnectorError('REPLY_BROKEN', 'Reply failed.');
+            if (mode === 'malformed') return false;
             return { status: mode };
         },
         acknowledge() { acknowledgements++; },
@@ -41,7 +42,8 @@ for (const mode of ['throws', 'unknown', 'failed']) test(`SDK source reports ${m
         assert.equal(summary.completed, 0); assert.equal(acknowledgements, 0);
         assert.equal(summary[mode === 'failed' ? 'failed' : 'unknown'], 1);
         assert.equal(outcomes.length, 1); assert.equal(outcomes[0].error.stage, 'reply');
-        assert.equal(outcomes[0].error.code, mode === 'throws' ? 'REPLY_BROKEN' : mode === 'unknown' ? 'REPLY_UNKNOWN' : 'REPLY_FAILED');
+        const codes = { throws: 'REPLY_BROKEN', unknown: 'REPLY_UNKNOWN', failed: 'REPLY_FAILED', malformed: 'INVALID_RECEIPT' };
+        assert.equal(outcomes[0].error.code, codes[mode]);
         assert.equal(outcomes[0].error.ambiguous, mode !== 'failed');
         assert.equal((await runner.get(outcomes[0].taskId)).reply.status, mode === 'failed' ? 'failed' : 'unknown');
     } finally { await runner.close(); }

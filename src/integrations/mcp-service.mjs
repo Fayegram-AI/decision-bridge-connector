@@ -4,7 +4,7 @@ import { toolSchema } from './mcp-schemas.mjs';
 import { readJson } from '../node/io.mjs';
 import { authorizeOperation, requestLifetime, validateAuthorization } from '../node/authorization.mjs';
 import { createRequestPolicy } from '../node/http-security.mjs';
-import { VERSION } from '../contracts.mjs';
+import { assertRunnerSchema, VERSION } from '../contracts.mjs';
 import { captureOperationArguments, requireWireBudget } from '../engine/input-capture.mjs';
 import { captureMcpBody } from './mcp-capture.mjs';
 import { SOURCE_ACTIVE } from '../node/host-activation.mjs';
@@ -43,6 +43,7 @@ export async function validateMcpOptions(options = {}) {
         'MCP maxBytes must be an integer from 1 through 64 MiB.');
     assert(runner && Array.isArray(flows) && flows.length > 0, 'MCP requires a runner and permitted flows.');
     assert(new Set(flows).size === flows.length, 'MCP permitted flows must be unique.');
+    assertRunnerSchema(runner);
     const available = await runner.ready;
     assert(available && typeof runner.get === 'function', 'MCP requires a ready runner.');
     for (const flow of flows) { identifier(flow, 'MCP flow'); assert(Object.hasOwn(available, flow), 'MCP permitted flow is unavailable.'); }

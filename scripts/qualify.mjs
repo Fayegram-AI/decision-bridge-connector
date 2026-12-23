@@ -35,36 +35,37 @@ async function seed(backend, path, namespace, task) {
     if (backend === 'postgres') {
         const { Client } = await import('pg'); const client = new Client({ connectionString: process.env.DBC_POSTGRES_URL }); await client.connect();
         try {
-            await client.query(`INSERT INTO dbc3_tasks(id,namespace,state,value) SELECT $1 || '-' || lpad(n::text,6,'0'),$1,'complete',
-                jsonb_set($2::jsonb,'{id}',to_jsonb($1 || '-' || lpad(n::text,6,'0')))::text FROM generate_series(1,100000) n`, [namespace, JSON.stringify(row)]);
+            await client.query(`INSERT INTO dbc4_tasks(id,namespace,state,value) SELECT id,$1,'complete',
+                (jsonb_set($2::jsonb,'{lineage,rootId}',to_jsonb(id)) || jsonb_build_object('id',id,'rootId',id))::text
+                FROM (SELECT $1::text || '-' || lpad(n::text,6,'0') AS id FROM generate_series(1,100000) n) seeds`, [namespace, JSON.stringify(row)]);
             // Claim plans must be measured against retained jobs as well as tasks;
             // a fresh database legitimately scans a two-row job table sequentially.
-            await client.query(`INSERT INTO dbc3_jobs(id,namespace,taskId,kind,flow,state,runAt,priority,value)
+            await client.query(`INSERT INTO dbc4_jobs(id,namespace,taskId,kind,flow,state,runAt,priority,value)
                 SELECT $1 || '-' || lpad(n::text,6,'0') || ':retained',$1,$1 || '-' || lpad(n::text,6,'0'),
                 'evaluation','load','acknowledged',0,0,
                 jsonb_build_object('id',$1 || '-' || lpad(n::text,6,'0') || ':retained','namespace',$1,
                     'taskId',$1 || '-' || lpad(n::text,6,'0'),'kind','evaluation','flow','load','state','acknowledged',
                     'runAt',0,'priority',0)::text FROM generate_series(1,100000) n`, [namespace]);
-            await client.query('ANALYZE dbc3_tasks'); await client.query('ANALYZE dbc3_jobs');
-            const list = await client.query('EXPLAIN SELECT value FROM dbc3_tasks WHERE namespace=$1 AND id>$2 ORDER BY id LIMIT 100', [namespace, namespace + '-050000']);
-            const claim = await client.query("EXPLAIN SELECT value FROM dbc3_jobs WHERE namespace=$1 AND kind='evaluation' AND state IN ('pending','retry_pending') AND runAt<=$2 ORDER BY priority,runAt,id LIMIT 128", [namespace, Date.now()]);
+            await client.query('ANALYZE dbc4_tasks'); await client.query('ANALYZE dbc4_jobs');
+            const list = await client.query('EXPLAIN SELECT value FROM dbc4_tasks WHERE namespace=$1 AND id>$2 ORDER BY id LIMIT 100', [namespace, namespace + '-050000']);
+            const claim = await client.query("EXPLAIN SELECT value FROM dbc4_jobs WHERE namespace=$1 AND kind='evaluation' AND state IN ('pending','retry_pending') AND runAt<=$2 ORDER BY priority,runAt,id LIMIT 128", [namespace, Date.now()]);
             return { list: list.rows.map(row => row['QUERY PLAN']), claim: claim.rows.map(row => row['QUERY PLAN']) };
         } finally { await client.end(); }
     }
     const db = new DatabaseSync(path);
     try {
         db.exec('BEGIN');
-        const insert = db.prepare('INSERT INTO dbc3_tasks(id,namespace,state,value) VALUES (?,?,?,?)');
-        const insertJob = db.prepare('INSERT INTO dbc3_jobs(id,namespace,taskId,kind,flow,state,runAt,priority,value) VALUES (?,?,?,?,?,?,?,?,?)');
+        const insert = db.prepare('INSERT INTO dbc4_tasks(id,namespace,state,value) VALUES (?,?,?,?)');
+        const insertJob = db.prepare('INSERT INTO dbc4_jobs(id,namespace,taskId,kind,flow,state,runAt,priority,value) VALUES (?,?,?,?,?,?,?,?,?)');
         for (let n = 1; n <= 100000; n++) {
             const id = `${namespace}-${String(n).padStart(6, '0')}`;
-            insert.run(id, namespace, 'complete', JSON.stringify({ ...row, id }));
+            insert.run(id, namespace, 'complete', JSON.stringify({ ...row, id, rootId: id, lineage: { ...row.lineage, rootId: id } }));
             const job = { id: `${id}:retained`, namespace, taskId: id, kind: 'evaluation', flow: 'load', state: 'acknowledged', runAt: 0, priority: 0 };
             insertJob.run(job.id, namespace, id, job.kind, job.flow, job.state, job.runAt, job.priority, JSON.stringify(job));
         }
         db.exec('COMMIT; ANALYZE;');
-        return { list: db.prepare('EXPLAIN QUERY PLAN SELECT value FROM dbc3_tasks WHERE namespace=? AND id>? ORDER BY id LIMIT 100').all(namespace, namespace + '-050000'),
-            claim: db.prepare("EXPLAIN QUERY PLAN SELECT value FROM dbc3_jobs WHERE namespace=? AND kind='evaluation' AND state IN ('pending','retry_pending') AND runAt<=? ORDER BY priority,runAt,id LIMIT 128").all(namespace, Date.now()) };
+        return { list: db.prepare('EXPLAIN QUERY PLAN SELECT value FROM dbc4_tasks WHERE namespace=? AND id>? ORDER BY id LIMIT 100').all(namespace, namespace + '-050000'),
+            claim: db.prepare("EXPLAIN QUERY PLAN SELECT value FROM dbc4_jobs WHERE namespace=? AND kind='evaluation' AND state IN ('pending','retry_pending') AND runAt<=? ORDER BY priority,runAt,id LIMIT 128").all(namespace, Date.now()) };
     } finally { db.close(); }
 }
 try {
@@ -114,7 +115,7 @@ try {
             await runner.close(); await store.close();
             if (backend === 'postgres') {
                 const { Client } = await import('pg'); const client = new Client({ connectionString: process.env.DBC_POSTGRES_URL }); await client.connect();
-                try { for (const table of TABLES) await client.query(`DELETE FROM dbc3_${table} WHERE namespace=$1`, [namespace]); }
+                try { for (const table of TABLES) await client.query(`DELETE FROM dbc4_${table} WHERE namespace=$1`, [namespace]); }
                 finally { await client.end(); }
             }
         }

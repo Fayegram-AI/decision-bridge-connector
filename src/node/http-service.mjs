@@ -1,3 +1,5 @@
+import { assertExecutionReport, assertRunnerSchema } from '../contracts.mjs';
+import { deliveryTaskId } from '../engine/receipts.mjs';
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { assert, bounded, publicError, snapshot } from '../util.mjs';
@@ -15,8 +17,7 @@ const errorStatus = new Map(Object.entries({ AUTHORIZATION_TIMEOUT: 503, HOST_NO
 /** Authorization must inspect the same resource identifier that invocation consumes. */
 export function operationTaskId(action, args) {
     if (!deliveryActions.has(action)) return args.taskId;
-    assert(typeof args.deliveryId === 'string' && args.deliveryId.includes(':delivery:'), 'Delivery not found.', 'NOT_FOUND');
-    return args.deliveryId.split(':delivery:')[0];
+    return deliveryTaskId(args.deliveryId);
 }
 
 /** Opaque leases carry the same flow authority as their captured execution. */
@@ -29,11 +30,17 @@ export async function operationFlow(runner, action, args) {
 }
 
 export async function invoke(runner, action, args, context = {}) {
+    assertRunnerSchema(runner);
     assert(actions.has(action), 'Unknown operation.', 'NOT_FOUND');
-    if (action === 'submit' || action === 'run') return runner[action](args.input, {
-        ...args.options, source: context.source ?? 'api',
-        ...(context.signal === undefined ? {} : { signal: context.signal }),
-    });
+    if (action === 'submit' || action === 'run') {
+        const flow = args.input?.flow;
+        const report = await runner[action](args.input, {
+            ...args.options, source: context.source ?? 'api',
+            ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
+        assertExecutionReport(report, runner.namespace, flow);
+        return report;
+    }
     if (action === 'preview') return runner.preview(args.input, { signal: context.signal });
     if (action === 'get') return runner.get(args.taskId, args.options);
     if (action === 'cancel' || action === 'openSnapshot') return runner[action](args.taskId);
@@ -69,11 +76,12 @@ export function validateHttpHandler({ runner, flow, authToken, authorize, allowA
     validateBearerToken(authToken);
     assert(typeof allowAdmin === 'boolean' && typeof allowRun === 'boolean', 'HTTP permission flags must be boolean.');
     assert(runner && flow, 'HTTP ingress requires a runner and a flow.');
+    assertRunnerSchema(runner);
     assert(['submission', 'request', 'event', 'result'].includes(inputMode), 'Invalid HTTP input mode.');
     assert(['admitted', 'complete'].includes(reply), 'HTTP reply must be admitted or complete.');
     assert(Number.isSafeInteger(maxBytes) && maxBytes > 0 && maxBytes <= 67108864, 'Invalid request byte limit.');
     assert(Number.isSafeInteger(replyTimeoutMs) && replyTimeoutMs > 0 && replyTimeoutMs <= 2147483647, 'Invalid HTTP reply timeout.');
-    if (reply === 'admitted') assert(runner.capabilities.durable, 'Admission acknowledgement requires durable storage.');
+    if (reply === 'admitted') assert(runner.capabilities.durable === true, 'Admission acknowledgement requires durable storage.');
     return permittedRequest;
 }
 

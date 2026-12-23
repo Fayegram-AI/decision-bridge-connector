@@ -6,6 +6,10 @@ several permitted flows. Where supported, `inputMode` selects `submission`, `req
 checks as SDK calls. Sources and workers can share one process or run in separate hosts
 backed by PostgreSQL.
 
+For [saved results](DATA.md#saved-model-evidence) that need the original request,
+use `inputMode: 'submission'` and include `validation.request` alongside `result`.
+With `inputMode: 'result'`, the entire incoming value becomes the result.
+
 | Source | Configuration and acknowledgement |
 | --- | --- |
 | HTTP | `flow`, `port`, `host`, `authToken`, `inputMode`, `reply`; durable admission response or complete-mode wait. An `authorize` callback requires `authorizationTimeoutMs`. |
@@ -15,7 +19,7 @@ backed by PostgreSQL.
 | Spool | `directory`, `flow`, optional `pollMs`, `leaseMs`; atomically claims `.json` files, then archives after durable admission. |
 | Redis | `url`, `stream`, `group`, `flow`, optional `consumer`; consumer-group pending recovery and ACK after durable admission. |
 | MCP | Set `transport` to `stdio` or `http` and bind `flows` or `flow`. Uses the official SDK for protocol framing. An `authorize` callback requires `authorizationTimeoutMs`. |
-| Live | SDK controller attachment or reconnecting factory; public Decision Bridge notifications retain native correlation. |
+| Live | Attach a Decision Bridge controller or supply a reconnecting factory. Notifications preserve their original correlation data. |
 
 Incoming process settings are captured when the source is constructed. `process.cwd` resolves
 relative to the configuration directory and defaults to that directory; absolute working
@@ -46,8 +50,7 @@ Invalid names, timing settings and supplied client methods fail before Redis com
 Quarantine defaults to `<stream>:quarantine`. The source writes the entry ID and error
 there before acknowledging the original entry. Retain the original stream if you need to inspect
 the submitted payload by ID. The quarantine destination must differ from the input stream.
-Each Redis source instance
-supports one consumer. Aborting its open signal or calling `close()` cancels setup, claims,
+Each Redis source instance supports one consumer. Aborting its open signal or calling `close()` cancels setup, claims,
 polling and remaining batch processing; a supplied client stays open. Messages already yielded
 retain independent acknowledgement and rejection budgets during ingress drain.
 An owned Redis connection stays open while yielded messages settle during `close()`.
@@ -65,15 +68,23 @@ can be reused if it remains connected.
 An iterable source implements `open({ signal })` and yields messages containing `input`, plus
 optional `acknowledge`, `reject`, and `reply` callbacks. A hosted source may instead implement
 `start({ runner, signal, name, role, whenActive })` and `close({ signal, timeoutMs } = {})`.
-Existing zero-argument cleanup methods remain supported. Iterable sources may also implement `close()`;
-the host calls it during ingress shutdown to release resources and unblock reads. Acknowledge means source consumption,
-reply means communication with the original caller, and an outgoing connection is a separately
-configured recipient. They have distinct lifecycles. A source may be consumed through
-`consumeSource` or a persistent host; support cancellation and resource ownership explicitly.
+The host calls `close` during ingress shutdown to release resources and unblock
+reads. Iterable sources can implement it too. A zero-argument `close()` is valid.
+
+Keep the three outcomes separate when using `consumeSource` or a persistent host.
+
+| Action | Purpose |
+| --- | --- |
+| `acknowledge` | The source can mark its message as consumed. |
+| `reply` | The original caller receives the selected response. |
+| Outgoing delivery | A configured recipient receives the selected payload. Its receipt tracks acceptance and completion. |
 
 Message callbacks run with the original message as their receiver. Reply callbacks
 receive the reply value and `{ signal }` cancellation context, including when an
-aggregation has not created an execution yet. `consumeSource` reports failed or
+aggregation has not created an execution yet. Reply callbacks can return the same
+JSON receipt as an ACK callback. For a reply, returning without a value or omitting
+the status means `submitted`. Malformed replies have an unknown outcome.
+`consumeSource` reports failed or
 unknown replies as reply-stage outcomes and withholds `acknowledge: 'completed'`.
 Hosted sources record those failures through `onError` and host error history.
 Host diagnostics retain recorded acknowledgement error codes and disposition flags.
@@ -82,9 +93,11 @@ Failed or unknown acknowledgement receipts without error details produce `ACK_FA
 `ACK_UNKNOWN` diagnostics. A reply or storage failure cannot reject an envelope whose
 acknowledgement succeeded or may have succeeded. Individual message failures remain separate
 from source readiness.
-ACK callbacks may return an object with `status: 'acknowledged'|'submitted'|'unknown'|'failed'`,
-optional `receipt` evidence and optional error details. Omitted status means acknowledged;
-`submitted` is retained as unknown. SDK consumers preserve external ACK evidence independently
+ACK callbacks can return without a value or return a JSON object with an optional
+`status` of `acknowledged`, `submitted`, `unknown`, or `failed`, optional `receipt` evidence
+and optional error details. Returning without a value or omitting the status confirms
+acknowledgement. The runner records `submitted` and malformed returns as unknown.
+SDK consumers preserve external ACK evidence independently
 of whether recording that evidence succeeds. Receipt bodies retain their own application-value limits.
 
 Incoming submissions preserve the independently bounded application values described in
@@ -123,8 +136,8 @@ Spool claims retain heartbeats while yielded messages await settlement, includin
 consumption. Repeating the same settlement shares its result; conflicting settlement is rejected.
 Close stops intake and drains unsettled claims within its budget, then releases their heartbeats.
 Unsettled input remains recoverable after a drain timeout. Standalone consumers must close the source.
-Close also fences claims being read or fingerprinted; unpublished claims stop heartbeating and
-remain available for lease recovery.
+If a source closes while reading or identifying a file, it stops renewing that
+claim. Another worker can recover the file after the lease expires.
 
 Consumption deadlines are configurable independently: `processingTimeoutMs` and `sourceTimeoutMs`
 default to 60000, `acknowledgementTimeoutMs` and `closeTimeoutMs` to 5000, `replyTimeoutMs` to 10000,
@@ -164,9 +177,8 @@ receives `{ aggregateId, status, correlationKey, events, missingSources }`, wher
 contains its `eventId` and original `event`. Each member keeps its own depth allowance.
 All members share the byte and node limits for the generated event. Define the flow's event
 template for that shape.
-Membership requires an event supplied by every configured source. Source names such as
-`constructor` and `toString` are valid identifiers and have the same membership requirements;
-an absent source appears in `missingSources` when an incomplete group is emitted.
+Each configured source must contribute an event to complete the group. An
+incomplete group lists absent sources in `missingSources`.
 `member` defaults to the incoming registry name and must belong to the selected rule. An explicit
 `eventIdPath` selects the member's semantic event ID, even when the transport supplies an
 idempotency key. Without that path, the host uses the input's idempotency key. `correlationPath`
@@ -195,6 +207,6 @@ Replaying an older replaced event cannot overwrite the latest evidence. Incomple
 windows default to discard; `emit` submits explicit incomplete evidence. Late evidence requires
 a new correlation group. The separate portable `createAggregator` utility is in-memory; use
 `createDurableAggregator` for restart persistence.
-Rule names accept the shared 256-character identifier limit. Internal source names use a stable
-digest when adding the aggregation prefix would exceed that limit; group metadata retains the
-full rule name.
+Rule names can contain up to 256 characters. If `aggregate:` plus the rule name
+exceeds that limit, the source ID uses a stable digest after the prefix. Read
+the group metadata to recover the full rule name.

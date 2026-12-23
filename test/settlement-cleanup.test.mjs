@@ -81,7 +81,7 @@ test('resource cleanup attempts every resource once and preserves all failures',
 
 test('CLI cleanup failures are sanitized operational errors and startup retains its primary cause', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-close-cli-')); let stdout = ''; let stderr = '';
-    const config = { schemaVersion: 3, extensions: [{ kind: 'outgoing', name: 'owned', module: './owned.mjs' }],
+    const config = { schemaVersion: 4, extensions: [{ kind: 'outgoing', name: 'owned', module: './owned.mjs' }],
         connectors: { out: { type: 'owned' } }, validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     try {

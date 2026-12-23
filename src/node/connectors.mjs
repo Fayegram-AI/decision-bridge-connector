@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from '../contracts.mjs';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
@@ -155,7 +156,7 @@ export function createProcessConnector(options = {}) {
         assert(context.destination === undefined, 'Process destinations are configured through command/args, not per-delivery overrides.');
         const metadata = Object.fromEntries(['deliveryId', 'attemptId', 'taskId', 'eventId', 'idempotencyKey']
           .filter(key => context[key] !== undefined).map(key => [key, context[key]]));
-        return encoded(inputMode === 'payload' ? payload : { schemaVersion: 3, payload, ...metadata }, maxInputBytes,
+        return encoded(inputMode === 'payload' ? payload : { schemaVersion: SCHEMA_VERSION, payload, ...metadata }, maxInputBytes,
           false, inputMode === 'payload' ? context.encoding : 'json', inputMode === 'envelope');
       });
       let stop;

@@ -1,3 +1,4 @@
+import { assertExecutionReport, assertRunnerSchema } from '../contracts.mjs';
 import { createLiveDecisions, validateLiveEvent } from '@fayegram-ai/decision-bridge/live';
 export { createLiveSource } from './live-source.mjs';
 import { ConnectorError, abortError, assert, bounded, fingerprint, freeze, id, identifier, isRecord, keysOnly, publicError, snapshot, stableStringify, validateSignal } from '../util.mjs';
@@ -64,6 +65,7 @@ export function attachLiveController({ controller: suppliedController, transport
   assert(!!suppliedController !== !!transport, 'Provide exactly one Live controller or transport.');
   assert(['run', 'admit'].includes(processing), 'Live processing must be run or admit.');
   assert(runner && typeof runner[processing === 'admit' ? 'submit' : 'run'] === 'function', 'Live ingress requires a runner.');
+  assertRunnerSchema(runner);
   identifier(flow, 'Live flow'); identifier(source, 'Live source'); identifier(sessionId, 'Live session ID');
   assert(Number.isSafeInteger(concurrency) && concurrency >= 1 && concurrency <= 64, 'Invalid Live concurrency.');
   assert(Number.isSafeInteger(maxPending) && maxPending >= concurrency && maxPending <= 100000, 'Invalid Live pending limit.');
@@ -118,8 +120,7 @@ export function attachLiveController({ controller: suppliedController, transport
           : runner.run(task, { signal, source, waitMs: processingTimeoutMs });
       },
         { signal: lifetime.signal, timeoutMs: processingTimeoutMs, stage: 'live-ingress' });
-      assert(isRecord(report) && ['completed', 'partial', 'failed', 'unknown', 'cancelled', 'queued', 'running'].includes(report.status),
-        'Runner returned an invalid execution report.', 'INVALID_RESPONSE');
+      assertExecutionReport(report, runner.namespace, flow);
       counts.admitted++;
       if (processing === 'run') {
         if (report.status === 'completed') counts.completed++; else counts.failed++;

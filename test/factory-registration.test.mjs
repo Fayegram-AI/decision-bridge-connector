@@ -18,7 +18,7 @@ const definition = `class Factory {
         return { validate: value => ({ ...value, created }) };
     }
 }`;
-const config = { schemaVersion: 3, validators: { v: { type: 'class-validator' } },
+const config = { schemaVersion: 4, validators: { v: { type: 'class-validator' } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
 
 for (const mode of ['programmatic', 'module']) test(`${mode} factories preserve prototype metadata and their original receiver`, async () => {
