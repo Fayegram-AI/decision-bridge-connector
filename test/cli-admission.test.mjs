@@ -18,7 +18,7 @@ test('CLI serve rejects invalid source names and volatile spool acknowledgement 
     try {
         await mkdir(incoming); await writeFile(join(incoming, 'valid.json'), original);
         for (const name of ['x'.repeat(257), 'one']) {
-            await writeFile(config, JSON.stringify({ schemaVersion: 3,
+            await writeFile(config, JSON.stringify({ schemaVersion: 4,
                 validators: { v: { type: 'schema', options: { schema: {} } } },
                 flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } },
                 incoming: { [name]: { type: 'spool', options: { directory: incoming, flow: 'a' } } } }));
@@ -33,7 +33,7 @@ test('CLI serve rejects invalid source names and volatile spool acknowledgement 
 
 test('CLI rejects unprepared retries and empty derived keys without creating work or files', { timeout: 30000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-retry-'));
-    const configuration = { schemaVersion: 3, placements: ['local'], store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const configuration = { schemaVersion: 4, placements: ['local'], store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         validators: { v: { type: 'schema', options: { schema: {} } } }, connectors: { sink: { type: 'file', options: { directory: 'out' } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v', connections: [
             { id: 'out', connector: 'sink', when: 'always', payload: 'raw-result', outputSchema: false, placement: 'local' },
@@ -62,7 +62,7 @@ test('CLI rejects unprepared retries and empty derived keys without creating wor
 
 test('CLI list honors the configured default and explicit page limits', { timeout: 20000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-pages-'));
-    const configuration = { schemaVersion: 3, limits: { pageSize: 1 }, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const configuration = { schemaVersion: 4, limits: { pageSize: 1 }, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         validators: { v: { type: 'schema', options: { schema: { type: 'number' } } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     const config = join(directory, 'config.json'); const options = join(directory, 'options.json');
@@ -82,7 +82,7 @@ test('CLI list honors the configured default and explicit page limits', { timeou
 
 test('CLI submit persists admission without execution options and a later worker resumes it', { timeout: 20000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-submit-'));
-    const configuration = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const configuration = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         validators: { v: { type: 'schema', options: { schema: { type: 'number' } } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     const config = join(directory, 'config.json'); const input = join(directory, 'input.json');
@@ -103,7 +103,7 @@ test('CLI submit persists admission without execution options and a later worker
 
 test('CLI pause rejects a missing destination target without blocking saved work', { timeout: 20000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-pause-'));
-    const configuration = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const configuration = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         validators: { v: { type: 'schema', options: { schema: {} } } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     const config = join(directory, 'config.json'); const options = join(directory, 'options.json'); let task;
     try {

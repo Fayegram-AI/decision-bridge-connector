@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { createMemoryStore, createDurableAggregator } from '../src/index.mjs';
 import { createRunner } from './helpers/runner.mjs';
@@ -20,8 +21,8 @@ for (const [name, factory] of stores) {
         try {
             for (const [index, kind, flow] of [[0, 'evaluation', 'a'], [1, 'delivery', 'a'], [2, 'chain', 'a'], [3, 'failure', 'a'], [4, 'evaluation', 'b']]) {
                 const taskId = `task-${namespace}-${index}`;
-                await store.admit({ id: taskId, namespace, flow, rootId: taskId, state: 'active',
-                    plan: { maxExecutions: 10, concurrency: 1 } }, [{ id: `${taskId}:job`, namespace, taskId, flow,
+                await store.admit({ ...rootTask(taskId, { concurrency: 1, maxExecutions: 10 }), namespace, flow, state: 'active' },
+                    [{ id: `${taskId}:job`, namespace, taskId, flow,
                     kind, destination: 'sink', state: 'pending', priority: 0, required: 1, createdAt: 0, runAt: 0, expiresAt: Date.now() + 100000,
                     attempts: [], plan: { dependsOn: [] } }]);
             }
@@ -31,10 +32,10 @@ for (const [name, factory] of stores) {
             const independent = await store.claim(namespace, 'evaluation', { worker: 'independent', flow: 'b' }); assert(independent);
             const occupied = claims.find(Boolean); await store.commit(occupied.job, { job: { state: 'acknowledged' } });
             const next = await store.claim(namespace, occupied.job.kind === 'chain' ? 'failure' : 'chain', { worker: 'next', flow: 'a' }); assert(next);
-            const excessId = `legacy-${namespace}`;
+            const excessId = `excess-${namespace}`;
             const excess = { id: `${excessId}:job`, namespace, taskId: excessId, flow: 'a', kind: 'delivery', state: 'active',
-                token: 'legacy-owner', leaseUntil: Date.now() + 100000, priority: 0, required: 1, plan: {} };
-            await store.admit({ ...next.task, id: excessId, rootId: excessId }, [excess]);
+                token: 'excess-owner', leaseUntil: Date.now() + 100000, priority: 0, required: 1, plan: {} };
+            await store.admit({ ...next.task, ...rootTask(excessId, { concurrency: 1, maxExecutions: 10 }) }, [excess]);
             await assert.rejects(store.commit(excess, { job: { acceptance: { receipt: { status: 'acknowledged' } } } }), { code: 'STALE_ATTEMPT' });
             assert.equal(await store.claim(namespace, 'evaluation', { flow: 'a' }), null);
             await store.commit(excess, { job: { state: 'acknowledged' } });
@@ -52,7 +53,7 @@ for (const [name, factory] of stores) {
         const rule = { id: 'one', revision: '1', flow: 'a', sources: ['x', 'y'], windowMs: 100000, maxGroups: 1 };
         const event = key => ({ source: 'x', eventId: key, correlationKey: key, event: 1 });
         try {
-            await store.aggregate(runner.namespace, 'legacy', () => ({ state: 'pending' }), 1);
+            await store.aggregate(runner.namespace, 'unscoped', () => ({ state: 'pending' }), 1);
             const unrelated = createDurableAggregator({ runner, rule: { ...rule, id: 'other', maxGroups: 10 } });
             await unrelated.add(event('other'));
             const first = createDurableAggregator({ runner, rule }); const retained = await first.add(event('first'));
@@ -67,7 +68,7 @@ for (const [name, factory] of stores) {
             const results = await Promise.allSettled([parallel.add(event('a')), parallel.add(event('b'))]);
             assert.equal(results.filter(item => item.status === 'fulfilled').length, 1);
             assert.equal(results.find(item => item.status === 'rejected').reason.code, 'RESOURCE_LIMIT');
-            await assert.rejects(store.aggregate(runner.namespace, 'legacy-overflow', () => ({ state: 'pending' }), 1), { code: 'RESOURCE_LIMIT' });
+            await assert.rejects(store.aggregate(runner.namespace, 'unscoped-overflow', () => ({ state: 'pending' }), 1), { code: 'RESOURCE_LIMIT' });
         } finally { await runner.close(); await store.close(); }
     });
 

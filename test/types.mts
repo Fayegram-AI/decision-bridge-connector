@@ -61,6 +61,8 @@ const booleanSchema: Flow = { ...flow, connections: [{ ...flow.connections![0]!,
 const asyncOutputValidator: RunnerOptions['validateOutput'] = async schema => schema !== false;
 void booleanSchema; void asyncOutputValidator;
 const runner = createRunner({ flows: { review: flow }, store: createMemoryStore(), validators: { schema: { revision: '1', validate: value => value } }, connectors: { audit: createCallbackConnector(async () => ({ status: 'acknowledged' })) } });
+const destinationKey: string = (await runner.ready).review!.connections[0]!.destinationKey;
+void runner.pause('destination', destinationKey);
 void consumeSource(runner, await createIncoming('stdin', { flow: 'review', inputMode: 'result' }));
 void consumeSource(runner, createSpoolSource({ directory: '.', flow: 'review' }));
 const listenerOnly = await createIncoming('http', { flow: 'review' });
@@ -100,7 +102,21 @@ void runner.redeliver('task');
 const decision: PolicyDecision = { status: 'review', reasons: [], policyRevision: '1' };
 // @ts-expect-error Review does not carry an accepted action outcome.
 const invalidDecision: PolicyDecision = { ...decision, outcome: 'act' };
-const configuration: ConnectorConfiguration = { schemaVersion: 3, flows: { review: flow } };
+const configuration: ConnectorConfiguration = { schemaVersion: 4, flows: { review: flow } };
+const currentStore = createMemoryStore();
+void currentStore.commit({}, { job: { state: 'acknowledged' }, jobs: [{ id: 'delivery', state: 'pending' }] });
+// @ts-expect-error The lease selects the job.
+void currentStore.commit({}, { job: { id: 'other' } });
+// @ts-expect-error A delivery update cannot reassign its execution.
+void currentStore.commit({}, { jobs: [{ id: 'delivery', taskId: 'other' }] });
+// @ts-expect-error Every delivery update needs its target ID.
+void currentStore.commit({}, { jobs: [{ state: 'pending' }] });
+// @ts-expect-error The store requires schema 4 on every task.
+currentStore.admit({}, [], null);
+// @ts-expect-error Preview snapshots require the same task schema as admission.
+currentStore.openPreview('default', { schemaVersion: '4' }, []);
+// @ts-expect-error Recovery query semantics must be explicit.
+currentStore.pendingJobs('default', 'revision');
 void createConfiguredRunner(configuration); void createHost({ runner, role: 'worker' });
 const startupSignal = new AbortController().signal;
 void createMcpConnector({ tool: 'fixture', client: { callTool: async () => ({ content: [] }) } }, { signal: startupSignal });

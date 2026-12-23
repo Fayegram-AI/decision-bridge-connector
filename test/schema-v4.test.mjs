@@ -7,7 +7,7 @@ import { createMemoryRepository } from '../src/storage/memory.mjs';
 import { createSQLiteStore } from '../src/storage/sqlite.mjs';
 import { createPostgresStore } from '../src/storage/postgres.mjs';
 
-const setup = store => ({ store, namespace: `v3-${crypto.randomUUID()}`, evaluators: { e: { revision: '1', execute: value => value } },
+const setup = store => ({ store, namespace: `v4-${crypto.randomUUID()}`, evaluators: { e: { revision: '1', execute: value => value } },
     validators: { v: { revision: '1', validate: value => value } },
     flows: { a: { revision: '1', inputs: ['request', 'result'], evaluator: 'e', validator: 'v' } } });
 const stores = [['memory', async () => createExecutionStore(createMemoryRepository())], ['sqlite', () => createSQLiteStore(':memory:')],
@@ -26,7 +26,7 @@ for (const [name, factory] of stores) {
             const preview = await runner.preview({ flow: 'a', kind: 'request', request });
             await runner.closeSnapshot(preview.snapshot.id);
             const current = await runner.run({ flow: 'a', kind: 'request', request });
-            assert.equal(current.status, 'completed'); assert.equal(current.schemaVersion, 3);
+            assert.equal(current.status, 'completed'); assert.equal(current.schemaVersion, 4);
             assert.equal(current.evaluation.hasResult, true); assert(!Object.hasOwn(current.evaluation, 'result'));
             assert(JSON.stringify(current).length < 2000);
             const bounded = await runner.get(current.taskId, { includeData: true, maxInlineBytes: 1024 });
@@ -55,7 +55,7 @@ for (const [name, factory] of stores) {
     });
     test(`${name}: policy names can use $data without colliding with reference metadata`, async () => {
         const store = await factory(); const options = setup(store);
-        options.policies = { p: { revision: '1', execute: () => ({ status: 'accepted' }) } };
+        options.policies = { p: { revision: '1', execute: () => ({ status: 'accepted', reasons: [], policyRevision: '1' }) } };
         options.flows.a.policies = { $data: { type: 'module', name: 'p' } };
         const runner = createRunner(options);
         try {
@@ -80,12 +80,19 @@ for (const [name, factory] of stores) {
             const frames = chunks.map(chunk => JSON.parse(new TextDecoder().decode(chunk)));
             assert.equal(frames.at(-1).type, 'end');
             const lease = await runner.openImport({ flow: 'a' });
+            let expiresAt = lease.expiresAt;
             for (const frame of frames.slice(0, -1)) {
-                const [progress, replay] = await Promise.all([runner.appendImport(lease.id, frame), runner.appendImport(lease.id, frame)]);
-                assert.equal(progress.verified, false);
-                assert.equal(replay.nextSequence, progress.nextSequence); assert.equal(replay.verified, progress.verified);
-                assert(replay.expiresAt >= progress.expiresAt);
+                // Either digest can finish first. Both appends advance the cursor only once.
+                const results = await Promise.all([runner.appendImport(lease.id, frame), runner.appendImport(lease.id, frame)]);
+                for (const progress of results) {
+                    assert.equal(progress.verified, false);
+                    assert.equal(progress.nextSequence, frame.seq + 1);
+                    assert(progress.expiresAt >= expiresAt);
+                }
+                expiresAt = Math.max(...results.map(progress => progress.expiresAt));
             }
+            assert(expiresAt > lease.expiresAt);
+            assert.equal((await runner.describeImport(lease.id)).expiresAt, expiresAt);
             await assert.rejects(runner.finishImport(lease.id), { code: 'INVALID_TRANSFER' });
             assert.equal((await runner.list()).items.length, 1);
             const trailer = frames.at(-1);

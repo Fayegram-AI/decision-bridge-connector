@@ -169,8 +169,8 @@ export async function* orderedMap(source, transform, concurrency = 4, { signal }
       }
     }
   } finally {
-    // All transform/read promises are observed. A caller stopping consumption owns
-    // cancellation of its in-flight tasks; we do not await uncooperative callbacks.
+    // Read and transform promises remain observed. Stopping iteration releases the
+    // source without waiting for callbacks. The caller cancels its in-flight tasks.
     if (!ended) releaseIterator(iterator);
   }
 }

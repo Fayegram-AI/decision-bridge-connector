@@ -1,5 +1,5 @@
 import { assert, delay } from '../util.mjs';
-import { COLUMNS, orderSql, querySql, rowValues, readRow, schemaSql, tableName } from './repository.mjs';
+import { COLUMNS, TABLE_PREFIX, orderSql, querySql, rowValues, readRow, schemaSql, tableName } from './repository.mjs';
 import { createExecutionStore } from './store.mjs';
 import { storeLimits } from './limits.mjs';
 
@@ -19,12 +19,12 @@ export async function createPostgresStore({ pool, connectionString, max = 10, ..
         setup = await pool.connect();
         for (let attempt = 0; ; attempt++) try {
             await setup.query('BEGIN');
-            await setup.query("SELECT pg_advisory_xact_lock(hashtext('dbc3-schema'))");
-            const { rows: legacy } = await setup.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND left(tablename,5) IN ('dbc1_','dbc2_') LIMIT 1");
-            assert(!legacy.length, 'Unsupported saved schema. Use a fresh schema-v3 database; existing state was preserved.', 'UNSUPPORTED_SCHEMA');
+            await setup.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${TABLE_PREFIX}-schema`]);
             const statements = schemaSql('pg');
             await setup.query(statements.filter(value => value.startsWith('CREATE TABLE')).join(';'));
-            const { rows: indexes } = await setup.query("SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename LIKE 'dbc3_%'");
+            const { rows: indexes } = await setup.query(
+                'SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND starts_with(tablename, $1)',
+                [`${TABLE_PREFIX}_`]);
             const existing = new Set(indexes.map(row => row.indexname));
             // Even IF NOT EXISTS takes table locks; reopening a store must avoid unnecessary DDL.
             const missing = statements.filter(value => value.startsWith('CREATE INDEX') && !existing.has(value.split(' ')[5]));

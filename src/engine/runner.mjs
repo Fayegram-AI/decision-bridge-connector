@@ -1,16 +1,19 @@
-import { abortError, assert, bounded, captureObject, delay, freeze, id, isRecord, keysOnly, publicError, runnerIdentity, snapshot, validateSignal } from '../util.mjs';
+import { assertStoreSchema, assertExecutionTask, checkedLease } from '../contracts.mjs';
+import { abortError, assert, bounded, delay, freeze, id, identifier, keysOnly, publicError, runnerIdentity, validateSignal } from '../util.mjs';
 import { createMemoryStore } from '../storage/memory.mjs';
 import { compileFlows } from './flows.mjs';
-import { prepare } from './admission.mjs';
+import { captureInput, prepare } from './admission.mjs';
+import { captureDeliveryResolution, captureEvaluationResolution, captureFinalCompletion } from './input-capture.mjs';
 import { executeClaim } from './worker.mjs';
 import { planOutputs } from './planning.mjs';
 import { report } from './reports.mjs';
 import { validateResolution } from './reconciliation.mjs';
 import { runnerTransfers } from './transfers.mjs';
+import { acquireLease } from './transfer-contracts.mjs';
 import { ADMISSION_OWNER } from './admission-owner.mjs';
 import { ADMISSION_LIFETIME, createAdmissionLifetime } from './admission-lifetime.mjs';
 import { AGGREGATE_EVENT } from './aggregation-values.mjs';
-import { acknowledgementFailure } from './receipts.mjs';
+import { acknowledgementFailure, captureAcknowledgement, captureReply, deliveryTaskId, replyFailure } from './receipts.mjs';
 
 export function validateWait(waitFor, waitMs) {
     assert(Number.isSafeInteger(waitMs) && waitMs > 0 && waitMs <= 2147483647, 'Invalid wait budget.');
@@ -21,15 +24,19 @@ export function validateWait(waitFor, waitMs) {
 export function createRunner(options) {
     const identity = runnerIdentity(options);
     const store = options.store ?? createMemoryStore(options.limits);
+    // Reads and administration can run before asynchronous flow compilation finishes.
+    assertStoreSchema(store);
+    assert(['pendingJobs', 'releaseClaim', 'openSnapshot', 'readSnapshot', 'listSnapshot', 'closeSnapshot', 'readValue',
+        'describeSnapshot', 'snapshotRecord', 'openPreview', 'readExportFrames', 'openImport', 'describeImport',
+        'appendImport', 'importedTask', 'completeImport', 'closeImport']
+        .every(method => typeof store[method] === 'function'),
+        'A schema-v4 store with recovery queries, claim release, data parts and snapshots is required.');
     const namespace = identity.namespace;
     const worker = identity.workerId ?? id('worker');
     const controller = new AbortController();
     const pending = new Set();
     let closed = false; let closing; let cursor = 0;
     const ready = compileFlows(options).then(flows => {
-        assert(store.capabilities.schemaVersion === 3 && store.capabilities.dataParts && store.capabilities.snapshots &&
-            ['openSnapshot', 'readSnapshot', 'listSnapshot', 'closeSnapshot', 'readValue'].every(method => typeof store[method] === 'function'),
-            'A schema-v3 store with data parts and snapshots is required.');
         if (Object.values(flows).some(flow => flow.connections.some(connection => connection.nextFlow)))
             assert(typeof store.findChildAdmission === 'function', 'Chaining requires store.findChildAdmission().');
         return flows;
@@ -39,9 +46,12 @@ export function createRunner(options) {
         try { await bounded(signal => options.onEvent(freeze(event), { signal }), { timeoutMs: 1000 }); }
         catch { /* Observers cannot alter execution or delivery outcomes. */ }
     };
+    function ensureOpen(internal = false) {
+        assert(!closed || internal, 'Runner is closed.', 'RUNNER_CLOSED');
+    }
     // Register before the first await so close cannot miss admission or a claim in progress.
     function track(operation, internal = false) {
-        assert(!closed || internal, 'Runner is closed.', 'RUNNER_CLOSED');
+        ensureOpen(internal);
         const work = Promise.resolve().then(operation);
         pending.add(work);
         work.then(() => pending.delete(work), () => pending.delete(work));
@@ -58,7 +68,11 @@ export function createRunner(options) {
         });
     }
     async function submit(input, context = {}, internal = false) {
-        reportOptions(context.report);
+        ensureOpen(internal);
+        context = { ...context, report: reportOptions(context.report) };
+        const aggregateField = context[AGGREGATE_EVENT] === true ? 'event'
+            : context.aggregateRequest && context.validationRequest === undefined ? 'request' : undefined;
+        input = captureInput(input, store.limits.maxBytes, aggregateField);
         return admissions.track(async () => {
             const signal = context.signal ? AbortSignal.any([context.signal, controller.signal]) : controller.signal;
             const flows = await ready;
@@ -68,6 +82,7 @@ export function createRunner(options) {
                 policyOnly: context.policyOnly, admissionOwner: context[ADMISSION_OWNER], signal, maxBytes: store.limits.maxBytes });
             if (signal.aborted) throw abortError('admission');
             const task = await store.admit(prepared.task, prepared.jobs, prepared.dedupKey);
+            assertExecutionTask(task);
             await notify({ type: 'task.admitted', taskId: task.id, flow: task.flow });
             return projectReport(task.id, context.report);
         }, internal);
@@ -86,6 +101,7 @@ export function createRunner(options) {
         let lease;
         try {
             lease = await store.openSnapshot(namespace, taskId);
+            checkedLease(lease);
             const entries = []; const omitted = []; let omittedCount = 0; let after; let remaining = maxInlineBytes;
             do {
                 if (signal?.aborted) throw abortError('wait');
@@ -100,7 +116,10 @@ export function createRunner(options) {
             } while (after);
             return freeze({ ...report(await store.snapshotRecord(namespace, lease.id, { metadata: true })), data: entries,
                 dataComplete: omittedCount === 0, dataOmitted: omitted, omittedCount });
-        } catch (error) { return freeze({ ...current, dataComplete: false, dataError: publicError(error, 'inspection') }); }
+        } catch (error) {
+            if (error?.code === 'UNSUPPORTED_SCHEMA') throw error;
+            return freeze({ ...current, dataComplete: false, dataError: publicError(error, 'inspection') });
+        }
         finally { if (lease) await store.closeSnapshot(namespace, lease.id).catch(() => {}); }
     }
     async function schedule({ taskId, claimSignal, workSignal, deadline }) {
@@ -111,19 +130,29 @@ export function createRunner(options) {
             const ordered = [...flows.slice(cursor % flows.length), ...flows.slice(0, cursor % flows.length)]; cursor++;
             const work = [];
             for (const flow of ordered) {
+                // Connections can share a destination. Fill its available slots, then
+                // defer another scan of an empty or blocked queue to the next tick.
+                const unavailable = new Set();
                 const candidates = [{ kind: 'evaluation' }, ...(flow.connections.some(connection => connection.nextFlow) ? [{ kind: 'chain' }] : []),
                     ...(flow.connections.some(connection => connection.when === 'failure') ? [{ kind: 'failure' }] : []),
                     ...flow.connections.map(connection => ({ kind: 'delivery', destination: connection.destinationKey }))];
                 for (const candidate of candidates) {
                     if (stopped()) return work.length;
+                    if (unavailable.has(candidate.destination)) continue;
                     const claim = await store.claim(namespace, candidate.kind, { worker, placements: identity.placements,
                         taskId, flow: flow.id, revision: flow.runtimeRevision, destination: candidate.destination });
-                    if (!claim) continue;
+                    if (!claim) {
+                        if (candidate.kind === 'delivery') unavailable.add(candidate.destination);
+                        continue;
+                    }
+                    try { assertExecutionTask(claim.task, { hydrated: candidate.kind !== 'delivery' }); }
+                    catch (error) {
+                        // Only the store can restore the original state and release a rate reservation.
+                        await store.releaseClaim(claim.job);
+                        throw error;
+                    }
                     if (stopped()) {
-                        if (!await store.releaseClaim?.(claim.job)) {
-                            try { await store.commit(claim.job, { job: { state: 'pending', token: null, leaseUntil: null } }); }
-                            catch (error) { if (error?.code !== 'STALE_LEASE') throw error; }
-                        }
+                        await store.releaseClaim(claim.job);
                         return work.length;
                     }
                     const task = executeClaim(claim, { store, options, signal: workSignal ? AbortSignal.any([workSignal, controller.signal]) : controller.signal, onEvent: notify,
@@ -154,10 +183,10 @@ export function createRunner(options) {
         async run(input, { signal, waitMs = 60000, waitFor = 'required', source, report } = {}) {
             validateSignal(signal);
             validateWait(waitFor, waitMs);
-            reportOptions(report);
+            const display = reportOptions(report);
             if (signal?.aborted) throw abortError('admission');
             const admitted = await submit(input, { source, signal });
-            return runner.execute(admitted.taskId, { signal, waitMs, waitFor, report });
+            return runner.execute(admitted.taskId, { signal, waitMs, waitFor, report: display });
         },
         async execute(taskId, { signal, waitMs = 60000, waitFor = 'required', report } = {}) {
             validateSignal(signal);
@@ -192,28 +221,44 @@ export function createRunner(options) {
             return schedule({ taskId, claimSignal: signal, workSignal: signal });
         },
         async get(taskId, reportOptions) { return projectReport(taskId, reportOptions); },
-        async openSnapshot(taskId) { return track(() => store.openSnapshot(namespace, taskId)); },
-        async listSnapshot(snapshotId, query) { return store.listSnapshot(namespace, snapshotId, query); },
-        async readSnapshot(snapshotId, partId, query) { return store.readSnapshot(namespace, snapshotId, partId, query); },
-        async readValue(snapshotId, partId) { return store.readValue(namespace, snapshotId, partId); },
+        async openSnapshot(taskId) {
+            return track(() => acquireLease(store.openSnapshot(namespace, taskId), id => store.closeSnapshot(namespace, id)));
+        },
+        async listSnapshot(snapshotId, query) {
+            await runner.describeSnapshot(snapshotId);
+            return store.listSnapshot(namespace, snapshotId, query);
+        },
+        async readSnapshot(snapshotId, partId, query) {
+            await runner.describeSnapshot(snapshotId);
+            return store.readSnapshot(namespace, snapshotId, partId, query);
+        },
+        async readValue(snapshotId, partId) {
+            await runner.describeSnapshot(snapshotId);
+            return store.readValue(namespace, snapshotId, partId);
+        },
         async closeSnapshot(snapshotId) { return store.closeSnapshot(namespace, snapshotId); },
-        async describeSnapshot(snapshotId) { return store.describeSnapshot(namespace, snapshotId); },
+        async describeSnapshot(snapshotId) { return checkedLease(await store.describeSnapshot(namespace, snapshotId)); },
         async list(query) {
             const page = await store.list(namespace, query);
+            for (const task of page.items) assertExecutionTask(task);
             const items = await Promise.all(page.items.map(task => runner.get(task.id)));
             // Retirement may remove an execution after the page was selected.
             return { items: items.filter(item => item !== null), next: page.next };
         },
         async preview(input, { signal } = {}) {
+            ensureOpen();
+            input = captureInput(input, store.limits.maxBytes);
             return prepareWork(signal, async signal => {
                 const flows = await ready;
                 const { task, jobs } = await prepare(input, { flows, options, namespace, source: 'preview', signal, maxBytes: store.limits.maxBytes });
-                const planned = task.result === undefined ? null : await planOutputs(task, options, { signal, maxBytes: store.limits.maxBytes });
+                const planned = task.result === undefined ? null : await planOutputs(task, options,
+                    { currentJobs: jobs, signal, maxBytes: store.limits.maxBytes });
                 let snapshot;
                 try {
                     if (signal.aborted) throw abortError('preview');
                     snapshot = await store.openPreview(namespace, { ...task, ...planned?.task }, jobs.map(job =>
                         ({ ...job, ...(planned?.jobs.find(update => update.id === job.id) ?? {}) })));
+                    checkedLease(snapshot);
                     if (signal.aborted) throw abortError('preview');
                     const value = report(await store.snapshotRecord(namespace, snapshot.id, { metadata: true }));
                     if (signal.aborted) throw abortError('preview');
@@ -225,11 +270,13 @@ export function createRunner(options) {
                 }
             });
         },
-        async retryDelivery(deliveryId) { return track(async () => runner.get(await store.mutateJob(namespace, deliveryId, 'retry'))); },
-        async resolveDelivery(deliveryId, resolution) { return track(async () => runner.get(await store.mutateJob(namespace, deliveryId, 'resolve', resolution))); },
+        async retryDelivery(deliveryId) { return updateDelivery(deliveryId, 'retry'); },
+        async resolveDelivery(deliveryId, resolution) { return updateDelivery(deliveryId, 'resolve', resolution); },
         async resolveEvaluation(taskId, resolution, { signal } = {}) {
+            ensureOpen();
+            resolution = captureEvaluationResolution(resolution, store.limits.maxBytes);
             return prepareWork(signal, async signal => {
-                const saved = await store.get(taskId, namespace, { jobData: false });
+                const saved = await savedTask(taskId);
                 const checked = await validateResolution(saved, resolution, options, { signal, maxBytes: store.limits.maxBytes });
                 if (signal.aborted) throw abortError('reconciliation');
                 await store.resolveEvaluation(namespace, taskId, checked);
@@ -237,12 +284,15 @@ export function createRunner(options) {
             });
         },
         async recordCompletion(deliveryId, completion) {
+            return updateDelivery(deliveryId, 'completion', completion);
+        },
+        async cancel(taskId) {
             return track(async () => {
-                assert(['completed', 'failed'].includes(completion.status), 'Invalid completion state.');
-                return runner.get(await store.mutateJob(namespace, deliveryId, 'completion', completion));
+                await requireCurrentTask(taskId);
+                await store.cancel(namespace, taskId);
+                return runner.get(taskId);
             });
         },
-        async cancel(taskId) { return track(async () => { await store.cancel(namespace, taskId); return runner.get(taskId); }); },
         recover: async () => track(() => store.recover(namespace)),
         maintain: async () => track(() => store.maintain(namespace)),
         inspect: () => store.inspect(namespace),
@@ -253,16 +303,20 @@ export function createRunner(options) {
             return track(async () => {
                 const attemptId = id('reply');
                 const expiresAt = Date.now() + timeoutMs;
+                await requireCurrentTask(taskId);
                 await store.recordReply(namespace, taskId, { status: 'in_flight', attemptId, expiresAt });
                 let disposition;
                 try {
                     const current = await runner.get(taskId);
                     const remaining = expiresAt - Date.now();
                     assert(remaining > 0, 'Reply deadline elapsed before dispatch.', 'EXPIRED');
-                    const receipt = await bounded(child => callback(current, { signal: child }),
+                    const received = await bounded(child => callback(current, { signal: child }),
                         { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, timeoutMs: remaining });
-                    assert(receipt?.status === undefined || ['acknowledged', 'submitted', 'unknown', 'failed'].includes(receipt.status), 'Invalid reply receipt.', 'INVALID_RECEIPT');
-                    disposition = { status: receipt?.status ?? 'submitted', attemptId };
+                    const receipt = captureReply(received, store.limits.maxBytes);
+                    disposition = { status: receipt.status, attemptId,
+                        ...(receipt.receipt === undefined ? {} : { receipt: receipt.receipt }) };
+                    const failure = replyFailure(receipt);
+                    if (failure) disposition.error = publicError(failure);
                 } catch (error) { disposition = { status: 'unknown', attemptId, error: publicError(error, 'reply') }; }
                 await store.recordReply(namespace, taskId, disposition);
                 return disposition;
@@ -272,9 +326,10 @@ export function createRunner(options) {
             validateSignal(signal);
             assert(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 2147483647, 'Invalid acknowledgement timeout.');
             return track(async () => {
-                assert(store.capabilities.durable, 'Source acknowledgement requires durable admission.');
+                assert(store.capabilities.durable === true, 'Source acknowledgement requires durable admission.');
                 const attemptId = id('ack');
                 const expiresAt = Date.now() + timeoutMs;
+                await requireCurrentTask(taskId);
                 await store.recordAcknowledgement(namespace, taskId, { status: 'in_flight', attemptId, expiresAt });
                 let disposition;
                 try {
@@ -282,11 +337,10 @@ export function createRunner(options) {
                     assert(remaining > 0, 'Acknowledgement deadline elapsed before dispatch.', 'EXPIRED');
                     const received = await bounded(child => callback({ taskId, signal: child }),
                         { signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal, timeoutMs: remaining });
-                    const receipt = received === undefined ? undefined : isRecord(received) ? captureObject(received, ['receipt'], store.limits.maxBytes) : snapshot(received, { maxBytes: store.limits.maxBytes });
-                    assert(receipt?.status === undefined || ['acknowledged', 'submitted', 'unknown', 'failed'].includes(receipt.status), 'Invalid source acknowledgement receipt.', 'INVALID_RECEIPT');
-                    disposition = { status: receipt?.status === 'submitted' ? 'unknown' : receipt?.status ?? 'acknowledged', attemptId,
-                        ...(receipt?.receipt === undefined ? {} : { receipt: receipt.receipt }) };
-                    const failure = acknowledgementFailure({ ...disposition, error: receipt?.error });
+                    const receipt = captureAcknowledgement(received, store.limits.maxBytes);
+                    disposition = { status: receipt.status, attemptId,
+                        ...(receipt.receipt === undefined ? {} : { receipt: receipt.receipt }) };
+                    const failure = acknowledgementFailure({ ...disposition, error: receipt.error });
                     if (failure) disposition.error = publicError(failure);
                 } catch (error) {
                     const failure = publicError(error, 'source-acknowledgement');
@@ -296,19 +350,30 @@ export function createRunner(options) {
                 return disposition;
             });
         },
-        pause: async (type, name, paused = true) => track(() => store.pause(namespace, type, name, paused)),
+        pause: async (type, name, paused = true) => track(async () => {
+            identifier(name, 'Pause target');
+            if (type === 'flow') assert(Object.hasOwn(await ready, name), 'Use a configured flow name.');
+            if (type === 'destination') {
+                const flows = Object.values(await ready);
+                assert(flows.some(flow => flow.connections.some(connection => connection.destinationKey === name)),
+                    'Use the destinationKey of a configured connection.');
+            }
+            return store.pause(namespace, type, name, paused);
+        }),
         async reprocess(taskId, options = {}) {
             keysOnly(options, ['flow', 'idempotencyKey', 'signal'], 'Reprocessing options');
-            return prepareWork(options.signal, signal => reprocess(taskId, options, false, signal), admissions.track);
+            const { flow, idempotencyKey, signal } = options;
+            return prepareWork(signal, child => reprocess(taskId, { flow, idempotencyKey }, false, child), admissions.track);
         },
         async redeliver(taskId, options = {}) {
             keysOnly(options, ['flow', 'idempotencyKey', 'signal'], 'Redelivery options');
-            assert(options.flow, 'Redelivery requires an explicit destination flow.');
-            return prepareWork(options.signal, signal => reprocess(taskId, options, true, signal), admissions.track);
+            const { flow, idempotencyKey, signal } = options;
+            identifier(flow, 'Redelivery destination flow');
+            return prepareWork(signal, child => reprocess(taskId, { flow, idempotencyKey }, true, child), admissions.track);
         },
         async reevaluate(taskId, { flow, signal } = {}) {
             return prepareWork(signal, async signal => {
-                const saved = await store.get(taskId, namespace, { jobData: false });
+                const saved = await savedTask(taskId);
                 assert(saved?.task.request !== undefined, 'Original evaluation request is unavailable.');
                 return submit({ flow: flow ?? saved.task.flow, kind: 'request', request: saved.task.request }, { source: 'reevaluate', signal,
                     aggregateRequest: saved.task.aggregateRequest,
@@ -329,8 +394,28 @@ export function createRunner(options) {
             return closing;
         },
     };
-    async function reprocess(taskId, { flow, idempotencyKey }, deliver, signal) {
+    // Reject an incompatible task before a custom store can mutate it or a callback can run.
+    async function requireCurrentTask(taskId) {
+        const saved = await store.get(taskId, namespace, { metadata: true });
+        assert(saved, 'Execution not found.', 'NOT_FOUND');
+        assertExecutionTask(saved.task);
+    }
+    function updateDelivery(deliveryId, operation, value) {
+        ensureOpen();
+        if (operation === 'completion') value = captureFinalCompletion(value, store.limits.maxBytes);
+        if (operation === 'resolve') value = captureDeliveryResolution(value, store.limits.maxBytes);
+        return track(async () => {
+            await requireCurrentTask(deliveryTaskId(deliveryId));
+            return runner.get(await store.mutateJob(namespace, deliveryId, operation, value));
+        });
+    }
+    async function savedTask(taskId) {
         const saved = await store.get(taskId, namespace, { jobData: false });
+        if (saved) assertExecutionTask(saved.task, { hydrated: true });
+        return saved;
+    }
+    async function reprocess(taskId, { flow, idempotencyKey }, deliver, signal) {
+        const saved = await savedTask(taskId);
         assert(saved?.task.result !== undefined, 'A saved result is required.');
         return submit({ flow: flow ?? saved.task.flow, kind: 'result', result: saved.task.result,
             evidenceAt: saved.task.evidenceAt, ...(saved.task.input?.validation === undefined ? {} : { validation: saved.task.input.validation }),

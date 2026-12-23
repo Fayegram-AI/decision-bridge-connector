@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,6 +27,7 @@ test('a separate SQLite store recovers an unused rate reservation before a late 
         const first = await owner.claim(runner.namespace, 'evaluation', options);
         assert.ok(first);
         await delay(Math.max(0, first.job.leaseUntil - Date.now() + 10));
+        assert.equal(await owner.releaseClaim(first.job), false, 'An expired owner cannot release work before recovery.');
         assert.equal(await recovery.recover(runner.namespace), 1);
         const next = await recovery.claim(runner.namespace, 'evaluation', { ...options, worker: 'recovery' });
         assert.ok(next, 'Recovery must clear the expired claim’s unused ten-second slot.');
@@ -91,8 +93,8 @@ for (const [name, factory] of stores) test(`${name}: releasing an unused lease r
     const runAt = Date.now() - 100;
     const options = { worker: 'test-worker', taskId, flow: 'a' };
     try {
-        await store.admit({ id: taskId, namespace, flow: 'a', state: 'active', rootId: taskId,
-            createdAt: runAt, plan: { maxExecutions: 1, concurrency: 1, rate: 0.1 } }, [
+        await store.admit({ ...rootTask(taskId, { concurrency: 1, rate: 0.1 }), namespace, flow: 'a', state: 'active',
+            createdAt: runAt }, [
             { id: `${taskId}:evaluation`, namespace, taskId, flow: 'a', kind: 'evaluation', state: 'retry_pending',
                 stage: 'prepared', createdAt: runAt, runAt, priority: 0, required: 1, token: null, leaseUntil: null },
         ]);
@@ -115,8 +117,8 @@ for (const [name, factory] of stores) test(`${name}: bounded claim pages reach r
     try {
         for (let index = 0; index < 129; index++) {
             const taskId = `${namespace}:${String(index).padStart(3, '0')}`;
-            await store.admit({ id: taskId, namespace, state: 'active', rootId: taskId, flow: 'a',
-                plan: { maxExecutions: 1, concurrency: 10 } }, [{ id: `${taskId}:evaluation`, taskId, namespace,
+            await store.admit({ ...rootTask(taskId, { concurrency: 10 }), namespace, state: 'active', flow: 'a' },
+                [{ id: `${taskId}:evaluation`, taskId, namespace,
                 flow: 'a', kind: 'evaluation', state: 'pending', priority: index === 128 ? 1 : 0,
                 runAt: index === 128 ? 1 : 10, createdAt: 0, placement: index === 128 ? 'local' : 'remote', required: 1 }]);
         }
@@ -176,7 +178,7 @@ test('slow candidate selection does not return an expired lease', async context 
     try {
         for (const flow of ['a', 'b']) {
             const taskId = `task-${flow}`;
-            await store.admit({ id: taskId, namespace, rootId: taskId, flow, state: 'active', plan: { maxExecutions: 1, concurrency: 1 } }, [
+            await store.admit({ ...rootTask(taskId, { concurrency: 1 }), namespace, flow, state: 'active' }, [
                 { id: `${taskId}:evaluation`, taskId, namespace, flow, kind: 'evaluation', state: 'pending', priority: 0, runAt: 0, required: 1 },
             ]);
         }

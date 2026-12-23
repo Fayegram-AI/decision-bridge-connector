@@ -5,6 +5,7 @@ import { invoke } from './http-service.mjs';
 import { bindInput } from './incoming.mjs';
 import { jsonLines, readJson, writeStream } from './io.mjs';
 import { validateWait } from '../engine/runner.mjs';
+import { destinationKey } from '../engine/flows.mjs';
 import { sourceBinding } from '../source-binding.mjs';
 import { assert, bounded, publicError } from '../util.mjs';
 import { VERSION } from '../contracts.mjs';
@@ -124,7 +125,14 @@ export async function main(argv, { stdin = process.stdin, stdout = process.stdou
         const loaded = await loadConfig(flags.config, { signal: controller.signal });
         if (command === 'config' && target === 'inspect') {
             phase = 'operation';
-            await writeStream(stdout, `${JSON.stringify(inspectConfiguration(loaded.config))}\n`, controller.signal); return 0;
+            const inspection = inspectConfiguration(loaded.config);
+            const destinations = [];
+            for (const [flow, definition] of Object.entries(inspection.flows)) {
+                for (const connection of definition.connections ?? []) {
+                    destinations.push({ flow, connectionId: connection.id, destinationKey: await destinationKey(connection) });
+                }
+            }
+            await writeStream(stdout, `${JSON.stringify({ ...inspection, destinations })}\n`, controller.signal); return 0;
         }
         const hosting = command === 'serve' || command === 'listen';
         const role = flags.role ?? loaded.config.host?.role ?? 'all';

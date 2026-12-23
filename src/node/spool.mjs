@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { link, lstat, mkdir, open, readdir, rename, rmdir, stat, unlink, utimes } from 'node:fs/promises';
-import { basename, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { abortError, assert, ConnectorError, delay, fingerprintCaptured, id, validateSignal } from '../util.mjs';
 import { incomingMetadata } from '../source-binding.mjs';
 import { createSourceSettlements } from './source-settlements.mjs';
@@ -40,23 +40,16 @@ async function removeEmpty(directory) {
     await rmdir(directory).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
 }
 
-/** New claims preserve full filenames; old flat claims remain recoverable after upgrade. */
+/** Only a claim directory with a single file identifies recoverable input. */
 async function recover(entry, working, root) {
     const container = join(working, entry.name);
-    if (entry.isDirectory()) {
-        if (!/^claim_[0-9a-f-]+$/.test(entry.name)) return;
-        const files = await readdir(container, { withFileTypes: true }).catch(error => {
-            if (error.code === 'ENOENT') return null;
-            throw error;
-        });
-        if (!files) return;
-        if (files.length === 1 && files[0].isFile()) await requeue(join(container, files[0].name), join(root, files[0].name));
-        await removeEmpty(container);
-    } else {
-        let original;
-        try { original = decodeURIComponent(entry.name.split('~')[0]); } catch { return; }
-        if (basename(original) === original) await requeue(container, join(root, original));
-    }
+    const files = await readdir(container, { withFileTypes: true }).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    });
+    if (!files) return;
+    if (files.length === 1 && files[0].isFile()) await requeue(join(container, files[0].name), join(root, files[0].name));
+    await removeEmpty(container);
 }
 
 /** Atomic claims and stable input identity support at-least-once local admission. */
@@ -84,7 +77,8 @@ export function createSpoolSource({ name = 'spool', revision = '1', directory, f
         for (const path of [root, working, archived, quarantine]) await mkdir(path, { recursive: true });
         let after; let queuedAfter;
         while (!signal.aborted) {
-            const entries = (await readdir(working, { withFileTypes: true })).filter(entry => entry.isFile() || entry.isDirectory())
+            const entries = (await readdir(working, { withFileTypes: true }))
+                .filter(entry => entry.isDirectory() && /^claim_[0-9a-f-]+$/.test(entry.name))
                 .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
             let page = entries.filter(entry => after === undefined || entry.name > after).slice(0, 100);
             if (!page.length && after !== undefined) page = entries.slice(0, 100);

@@ -1,7 +1,8 @@
+import { assertExecutionReport, assertRunnerSchema } from './contracts.mjs';
 import { ConnectorError, abortError, assert, bounded, freeze, identifier, isRecord, publicError,
   snapshot, validateSignal } from './util.mjs';
-import { captureEnvelope, captureReceiptBody, captureSubmission } from './engine/input-capture.mjs';
-import { acknowledgementFailure, replyFailure } from './engine/receipts.mjs';
+import { captureSubmission } from './engine/input-capture.mjs';
+import { acknowledgementFailure, captureAcknowledgement, replyFailure } from './engine/receipts.mjs';
 import { SOURCE_BINDING, validateSourceBinding } from './source-binding.mjs';
 
 function optionsObject(value, keys, label) {
@@ -80,6 +81,7 @@ export async function consumeSource(runner, source, options = {}) {
     optionsObject(options, ['acknowledge', 'concurrency', 'signal', 'onOutcome', 'observerTimeoutMs', 'processingTimeoutMs',
       'sourceTimeoutMs', 'acknowledgementTimeoutMs', 'replyTimeoutMs', 'closeTimeoutMs'], 'Source consumption options');
   assert(runner && typeof runner.submit === 'function' && typeof runner.execute === 'function', 'Source consumption requires a runner.');
+  assertRunnerSchema(runner);
   assert(source && typeof source.open === 'function', 'Incoming source requires open().');
   identifier(source.name, 'Incoming source name'); identifier(source.revision, 'Incoming source revision');
   const capabilities = snapshot(source.capabilities);
@@ -144,13 +146,9 @@ export async function consumeSource(runner, source, options = {}) {
           called = true;
           try {
             const receipt = await envelope.acknowledge.call(message, context(child));
-            const value = receipt === undefined ? {} : captureEnvelope(receipt, {
-              receipt: body => captureReceiptBody(body, runner.store?.limits?.maxBytes),
-            });
-            assert(value.status === undefined || ['acknowledged', 'submitted', 'unknown', 'failed'].includes(value.status),
-              'Incoming acknowledgement returned an invalid receipt.', 'INVALID_RECEIPT');
-            externalAcknowledgement = value.status === 'submitted' ? 'unknown' : value.status ?? 'acknowledged';
-            return { ...value, status: externalAcknowledgement };
+            const value = captureAcknowledgement(receipt, runner.store.limits?.maxBytes);
+            externalAcknowledgement = value.status;
+            return value;
           } catch (error) {
             externalAcknowledgement = publicError(error).ambiguous === false ? 'failed' : 'unknown';
             throw error;
@@ -188,11 +186,13 @@ export async function consumeSource(runner, source, options = {}) {
       assert(isRecord(envelope.input), 'Incoming task must be an object.', 'INVALID_SOURCE_MESSAGE');
       // The submission envelope combines independently bounded application values.
       const task = captureSubmission(envelope.input);
+      const flow = task.flow;
       if (combined.aborted) throw abortError('admission');
       phase = 'admission';
       const admitted = await bounded(child => { dispatched = true; return runner.submit(task, { source: source.name, signal: child }); },
         { signal: combined, timeoutMs: processingTimeoutMs, stage: phase });
-      identifier(admitted?.taskId, 'Admitted task ID'); taskId = admitted.taskId; report = admitted;
+      assertExecutionReport(admitted, runner.namespace, flow);
+      identifier(admitted.taskId, 'Admitted task ID'); taskId = admitted.taskId; report = admitted;
       counts.admitted++;
       if (acknowledge === 'admitted') await acknowledgeMessage();
       phase = 'execution'; dispatched = false;
@@ -200,8 +200,8 @@ export async function consumeSource(runner, source, options = {}) {
         dispatched = true;
         return runner.execute(taskId, { signal: child, waitMs: processingTimeoutMs });
       }, { signal: combined, timeoutMs: processingTimeoutMs, stage: phase });
-      assert(isRecord(executed) && executed.taskId === taskId && ['completed', 'partial', 'failed', 'unknown', 'cancelled', 'queued', 'running'].includes(executed.status),
-        'Runner returned an invalid execution report.', 'INVALID_RESPONSE');
+      assertExecutionReport(executed, runner.namespace, flow, taskId);
+      const status = executed.status;
       report = executed;
       if (envelope.reply) {
         phase = 'reply'; dispatched = false;
@@ -213,15 +213,15 @@ export async function consumeSource(runner, source, options = {}) {
         const failure = replyFailure(disposition);
         if (failure) throw failure;
       }
-      if (report.status === 'completed') {
+      if (status === 'completed') {
         counts.completed++;
         if (acknowledge === 'completed') await acknowledgeMessage();
       } else {
-        if (report.status === 'unknown') counts.unknown++;
-        else if (report.status === 'cancelled') counts.cancelled++;
+        if (status === 'unknown') counts.unknown++;
+        else if (status === 'cancelled') counts.cancelled++;
         else counts.failed++;
-        error = { code: 'TASK_UNSETTLED', message: `Task processing ended with ${report.status}.`, stage: 'execution',
-          ...(report.status === 'unknown' ? { ambiguous: true } : {}) };
+        error = { code: 'TASK_UNSETTLED', message: `Task processing ended with ${status}.`, stage: 'execution',
+          ...(status === 'unknown' ? { ambiguous: true } : {}) };
       }
     } catch (cause) {
       error = publicError(cause, phase);

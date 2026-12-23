@@ -75,7 +75,7 @@ export default {apiVersion:1,revision:'1',schema:{},create(){return{validate:x=>
                 : original.call(this, other, locales, options);
         };
         const { createConfiguredRunner } = await import(${JSON.stringify(configuration)});
-        const config = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+        const config = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
             extensions: [{ kind: 'validator', name: 'v', module: './entry.mjs' }],
             validators: { v: { type: 'v' } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
         const runner = await createConfiguredRunner(config, { baseDir: process.env.DBC_FIXTURE });
@@ -113,7 +113,7 @@ test('BOM and hashbang modules retain import.meta identity and original file URL
 
 test('unsupported dependency graphs fail before an extension factory or listener starts', () => fixture(async directory => {
     const key = `graph_${crypto.randomUUID()}`; globalThis[key] = 0;
-    const config = { schemaVersion: 3, extensions: [{ kind: 'validator', name: 'v', module: './entry.mjs' }],
+    const config = { schemaVersion: 4, extensions: [{ kind: 'validator', name: 'v', module: './entry.mjs' }],
         validators: { v: { type: 'v' } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     try {
         await writeFile(join(directory, 'entry.mjs'), `globalThis[${JSON.stringify(key)}]++;export default {apiVersion:1,revision:'1',schema:{},create(){}};
@@ -135,7 +135,7 @@ test('released preparations fence verification without releasing another owner o
 }));
 
 test('configured extensions preserve valid long revisions and reject invalid declarations', () => fixture(async directory => {
-    const config = { schemaVersion: 3, extensions: [{ kind: 'validator', name: 'v', module: './entry.mjs' }],
+    const config = { schemaVersion: 4, extensions: [{ kind: 'validator', name: 'v', module: './entry.mjs' }],
         validators: { v: { type: 'v' } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     for (const length of [191, 192, 256, 257]) {
         await writeFile(join(directory, 'entry.mjs'), `export default {apiVersion:1,revision:'${'r'.repeat(length)}',schema:{},create(){return{validate:x=>x};}};`);
@@ -153,7 +153,7 @@ test('service helper reload retains old worker code and a failed graph leaves cu
     await writeFile(join(directory, 'entry.mjs'), `import {value} from './helper.mjs';export default {apiVersion:1,revision:'1',schema:{},
 create(){return {execute:()=>value}}};`);
     await writeFile(join(directory, 'helper.mjs'), 'export const value=1;');
-    const config = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
+    const config = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } },
         extensions: [{ kind: 'evaluator', name: 'local', module: './entry.mjs' }], evaluators: { e: { type: 'local' } },
         flows: { a: { revision: '1', inputs: ['request'], evaluator: 'e' } }, host: { role: 'ingress' } };
     const service = await createService(config, { baseDir: directory });

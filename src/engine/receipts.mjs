@@ -1,6 +1,12 @@
 import { assert, ConnectorError, isRecord } from '../util.mjs';
 import { captureCompletion, captureEnvelope, captureReceiptBody } from './input-capture.mjs';
 
+/** Administration and authorization must select the same delivery owner. */
+export function deliveryTaskId(deliveryId) {
+    assert(typeof deliveryId === 'string' && deliveryId.includes(':delivery:'), 'Delivery not found.', 'NOT_FOUND');
+    return deliveryId.split(':delivery:')[0];
+}
+
 /** Runner.reply records callback failures as dispositions rather than rejecting. */
 export function replyFailure(disposition) {
     if (!isRecord(disposition) || !['unknown', 'failed'].includes(disposition.status)) return null;
@@ -9,6 +15,27 @@ export function replyFailure(disposition) {
     return new ConnectorError(typeof error.code === 'string' && error.code.length ? error.code : unknown ? 'REPLY_UNKNOWN' : 'REPLY_FAILED',
         typeof error.message === 'string' ? error.message : unknown ? 'Caller reply has no confirmed outcome.' : 'Caller reply failed.',
         { ...error, stage: 'reply', ambiguous: unknown });
+}
+
+/** Only void or a JSON receipt can confirm a channel operation. */
+function channelReceipt(value, maxBytes, defaultStatus) {
+    assert(value === undefined || isRecord(value), 'Invalid channel receipt.', 'INVALID_RECEIPT');
+    const receipt = value === undefined ? {} : captureEnvelope(value, {
+        receipt: body => captureReceiptBody(body, maxBytes),
+    });
+    const { status = defaultStatus } = receipt;
+    assert(['acknowledged', 'submitted', 'unknown', 'failed'].includes(status), 'Invalid channel receipt.', 'INVALID_RECEIPT');
+    return { ...receipt, status };
+}
+
+export function captureReply(value, maxBytes) {
+    return channelReceipt(value, maxBytes, 'submitted');
+}
+
+export function captureAcknowledgement(value, maxBytes) {
+    const receipt = channelReceipt(value, maxBytes, 'acknowledged');
+    const { status } = receipt;
+    return { ...receipt, status: status === 'submitted' ? 'unknown' : status };
 }
 
 /** An unsuccessful acknowledgement need not carry transport-specific error details. */

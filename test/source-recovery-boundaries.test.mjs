@@ -30,12 +30,16 @@ test('opaque source-open and iteration errors become reported outcomes with clea
 test('spool recovery progresses beyond a full page of live processing leases', { timeout: 10000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-spool-pages-')); const controller = new AbortController();
     const working = join(directory, '.processing'); await mkdir(working);
-    for (let index = 0; index < 100; index++) await writeFile(join(working, `a${String(index).padStart(3, '0')}.json~live`), '{}');
-    const stale = join(working, 'z.json~stale'); await writeFile(stale, '{"kind":"result","result":42}'); await utimes(stale, new Date(0), new Date(0));
+    for (let index = 0; index < 100; index++) await mkdir(join(working, `claim_${String(index).padStart(3, '0')}`));
+    const unrelated = join(working, 'notes.txt');
+    await writeFile(unrelated, 'keep');
+    const stale = join(working, 'claim_fff'); await mkdir(stale);
+    await writeFile(join(stale, 'z.json'), '{"kind":"result","result":42}'); await utimes(stale, new Date(0), new Date(0));
     const iterator = createSpoolSource({ directory, flow: 'a', pollMs: 1, leaseMs: 60000 }).open({ signal: controller.signal });
     try {
         const item = await bounded(() => iterator.next(), { timeoutMs: 5000 });
         assert.equal(item.value.input.result, 42); await item.value.acknowledge();
+        assert.equal(await readFile(unrelated, 'utf8'), 'keep');
     } finally {
         controller.abort(); await bounded(() => iterator.return(), { timeoutMs: 1000 }).catch(() => {});
         await rm(directory, { recursive: true, force: true });

@@ -204,7 +204,7 @@ export function deliveryPreflight(operation) {
   }
 }
 
-// Keep Core's public diagnostics and error type when adding a local admission disposition.
+// Preserve Decision Bridge diagnostics when classifying an oversized input at admission.
 class OversizedCoreInput extends DecisionError {
   inputInvalid = true;
   ambiguous = false;
@@ -215,7 +215,7 @@ class OversizedCoreInput extends DecisionError {
 export function invalidInput(error) {
   const failure = publicError(error);
   if (failure.retryable === true || failure.ambiguous === true) return error;
-  // Core checks its wire and attachment limits locally. A provider may also return this code after I/O.
+  // Both local size checks and provider responses can report REQUEST_TOO_LARGE.
   if (failure.code === 'REQUEST_TOO_LARGE' && error instanceof DecisionError && failure.status === undefined &&
     failure.attempts === undefined && (failure.source === 'client' || failure.source === undefined))
     return new OversizedCoreInput(failure.message, { ...failure, retryable: false });

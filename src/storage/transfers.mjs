@@ -1,3 +1,4 @@
+import { assertExecutionTask, assertTaskSchema, checkedLease, SCHEMA_VERSION } from '../contracts.mjs';
 import { referenceNode } from './data-ref.mjs';
 import { assert, fingerprint, freeze, id, isRecord, snapshot, stableStringify } from '../util.mjs';
 import { CHUNK_BYTES, digest } from './values.mjs';
@@ -15,19 +16,38 @@ export function createTransfers(data, inspection, limits) {
         await tx.lock(key(namespace, 'transfers'));
         const owner = await tx.get('owners', transferId, true);
         assert(owner?.namespace === namespace && (owner.kind === 'import' || complete && owner.kind === 'import-complete'), 'Import not found.', 'NOT_FOUND');
+        checkedLease(owner);
         assert(owner.expiresAt > Date.now(), 'Import expired.', 'TRANSFER_EXPIRED');
+        assert(!owner.verified || hashPattern.test(owner.rootId), 'Verified import has no admission identity.', 'INVALID_RECORD');
+        assert(owner.kind === 'import-complete' ? owner.verified === true && typeof owner.resultTaskId === 'string' && owner.resultTaskId.length > 0
+            : owner.resultTaskId === undefined, 'Invalid import completion state.', 'INVALID_RECORD');
         return owner;
+    }
+    // Matching sessions share the same admission key, even when another session made the admission.
+    async function verifyAdmission(tx, owner, taskId) {
+        assert(owner.verified === true, 'Import has not passed integrity verification.', 'INVALID_TRANSFER');
+        assert(hashPattern.test(owner.checksum) && owner.rootId === await admissionIdentity(owner),
+            'Invalid import admission identity.', 'INVALID_RECORD');
+        const admission = await tx.get('dedup', owner.rootId);
+        assert(admission?.namespace === owner.namespace && admission.taskId === taskId,
+            'Import completion requires the admitted task.', 'INVALID_RECORD');
+        const task = await tx.get('tasks', taskId, false, owner.namespace);
+        assertExecutionTask(task);
+        assert(task.flow === owner.flow && task.admissionOwner?.kind === 'import' && task.admissionKey === owner.rootId,
+            'Import task does not match its admission.', 'INVALID_RECORD');
+        assert(task.plan.runtimeRevision === owner.runtimeRevision, 'Import destination revision changed.', 'REVISION_UNAVAILABLE');
     }
     async function openImport(namespace, flow, runtimeRevision) {
         return raw.transaction(async tx => {
             await tx.lock(key(namespace, 'transfers'));
             assert(await tx.count('owners', { namespace, kind: { in: ['snapshot', 'import', 'import-complete'] }, expiresAt: { gt: Date.now() } }) < limits.maxTransfers,
                 'Transfer capacity reached.', 'RESOURCE_LIMIT');
-            const owner = { id: id('import'), namespace, flow, runtimeRevision, kind: 'import', expiresAt: Date.now() + limits.transferIdleMs,
+            const owner = { id: id('import'), namespace, flow, runtimeRevision, kind: 'import',
+                schemaVersion: SCHEMA_VERSION, expiresAt: Date.now() + limits.transferIdleMs,
                 seq: 0, hash: EMPTY_HASH, wireBytes: 0, recordCount: 0, currentRecord: null, currentBlob: null,
                 lastBlob: '', phase: 'header', verifying: null, verified: false };
             await tx.insert('owners', owner);
-            return { id: owner.id, flow, expiresAt: owner.expiresAt, schemaVersion: 3 };
+            return { id: owner.id, flow, expiresAt: owner.expiresAt, schemaVersion: owner.schemaVersion };
         });
     }
     async function gather(tx, namespace, transferId, kind, rootId, maximum) {
@@ -77,7 +97,7 @@ export function createTransfers(data, inspection, limits) {
         } else {
             value = snapshot(value, { maxBytes: 4194304 });
             assert(isRecord(value) && value.id === work.pending.recordId && typeof value.namespace === 'string' &&
-                (work.pending.entity !== 'task' || value.schemaVersion === 3 && typeof value.flow === 'string'), 'Invalid saved metadata.', 'INVALID_TRANSFER');
+                (work.pending.entity !== 'task' || value.schemaVersion === SCHEMA_VERSION && typeof value.flow === 'string'), 'Invalid saved metadata.', 'INVALID_TRANSFER');
         }
         await raw.transaction(async tx => {
             const owner = await importOwner(tx, namespace, transferId, { complete: true });
@@ -171,15 +191,15 @@ export function createTransfers(data, inspection, limits) {
         await verifyPending(namespace, transferId);
         return raw.transaction(async tx => {
             const owner = await importOwner(tx, namespace, transferId, { complete: true });
-            // Previously verified sessions acquire the identity before their next finish attempt.
-            if (owner.verified && !owner.rootId) {
-                owner.rootId = await admissionIdentity(owner); await tx.put('owners', owner);
+            if (owner.kind === 'import-complete') {
+                await verifyAdmission(tx, owner, owner.resultTaskId);
+                return { schemaVersion: SCHEMA_VERSION, taskId: owner.resultTaskId, flow: owner.flow, runtimeRevision: owner.runtimeRevision };
             }
-            if (owner.resultTaskId) return { taskId: owner.resultTaskId, flow: owner.flow, runtimeRevision: owner.runtimeRevision };
-            assert(owner.verified, 'Import has not passed integrity verification.', 'INVALID_TRANSFER');
+            assert(owner.verified === true, 'Import has not passed integrity verification.', 'INVALID_TRANSFER');
             const [source] = await tx.find('records', { ownerId: transferId, kind: 'source-task' }, { limit: 1 });
             assert(source, 'Saved task metadata is missing.', 'INVALID_TRANSFER');
             const metadata = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(await gather(tx, namespace, transferId, 'incoming-record', source.rootId, 4194304)));
+            assertTaskSchema(metadata);
             const value = async wrapped => {
                 if (wrapped === undefined) return undefined;
                 assert(referenceNode(wrapped) && wrapped.$data.kind === 'json', 'Saved evidence requires an application data reference.', 'INVALID_TRANSFER');
@@ -201,7 +221,7 @@ export function createTransfers(data, inspection, limits) {
                     .map(async ([name, child]) => [name, await expandRequest(child)])));
             }
             assert(metadata.result !== undefined, 'Import requires a saved result.', 'INVALID_TRANSFER');
-            return { flow: owner.flow, runtimeRevision: owner.runtimeRevision, checksum: owner.checksum,
+            return { schemaVersion: metadata.schemaVersion, flow: owner.flow, runtimeRevision: owner.runtimeRevision, checksum: owner.checksum,
                 evidenceAt: metadata.evidenceAt, result: await value(metadata.result), validation: await value(metadata.input?.validation),
                 originalRequest: await (metadata.aggregateRequest === true ? expandRequest(metadata.request) : value(metadata.request)),
                 ...(metadata.aggregateRequest === true ? { aggregateRequest: true } : {}) };
@@ -209,8 +229,10 @@ export function createTransfers(data, inspection, limits) {
     }
     async function completeImport(namespace, transferId, taskId) {
         return raw.transaction(async tx => {
+            await tx.lock(key(namespace, 'admission'));
             const owner = await importOwner(tx, namespace, transferId, { complete: true });
             assert(!owner.resultTaskId || owner.resultTaskId === taskId, 'Import was completed with another task.', 'CONFLICT');
+            await verifyAdmission(tx, owner, taskId);
             await tx.put('owners', { ...owner, kind: 'import-complete', resultTaskId: taskId });
         });
     }
@@ -225,14 +247,19 @@ export function createTransfers(data, inspection, limits) {
     async function describeImport(namespace, transferId) {
         return raw.transaction(async tx => {
             const owner = await importOwner(tx, namespace, transferId, { complete: true });
-            return { id: owner.id, flow: owner.flow, expiresAt: owner.expiresAt, schemaVersion: 3 };
+            return { id: owner.id, flow: owner.flow, expiresAt: owner.expiresAt, schemaVersion: owner.schemaVersion };
         });
     }
     async function prepareExport(namespace, snapshotId) {
         await inspection.catalogue(namespace, snapshotId);
         return raw.transaction(async tx => {
             const owner = await inspection.owner(tx, namespace, snapshotId);
-            if (owner.exportState?.blobOrderVersion === 1) return;
+            if (owner.exportState !== undefined) {
+                const { blobOrdinal, blobCount } = owner.exportState;
+                assert(Number.isSafeInteger(blobOrdinal) && blobOrdinal >= 0 && Number.isSafeInteger(blobCount) && blobOrdinal <= blobCount,
+                    'Invalid saved export cursor.', 'INVALID_RECORD');
+                return;
+            }
             let after; const unique = new Map();
             do {
                 const rows = await tx.find('records', { namespace, ownerId: snapshotId, kind: 'part' }, { limit: 128, order: ['ordinal'], after });
@@ -243,13 +270,12 @@ export function createTransfers(data, inspection, limits) {
             const values = [...unique].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
             for (let ordinal = 0; ordinal < values.length; ordinal++) {
                 const [sha256, ref] = values[ordinal];
-                await tx.put('records', { id: key(snapshotId, 'export-blob', sha256), namespace, ownerId: snapshotId,
+                await tx.insert('records', { id: key(snapshotId, 'export-blob', ordinal), namespace, ownerId: snapshotId,
                     kind: 'export-blob', rootId: sha256, ordinal, ref });
             }
-            // Earlier sessions keep their saved frames and hash cursor during metadata upgrade.
-            const state = owner.exportState ?? { phase: 'header', seq: 0, hash: EMPTY_HASH, record: 0, offset: 0,
-                blobAfter: '', currentBlob: null, chunk: 0, wireBytes: 0 };
-            await tx.put('owners', { ...owner, exportState: { ...state, blobOrderVersion: 1 } });
+            const exportState = { phase: 'header', seq: 0, hash: EMPTY_HASH, record: 0, offset: 0,
+                blobOrdinal: 0, blobCount: values.length, chunk: 0, wireBytes: 0 };
+            await tx.put('owners', { ...owner, exportState });
         });
     }
     async function publicFrame(tx, namespace, saved) {
@@ -267,7 +293,7 @@ export function createTransfers(data, inspection, limits) {
                 assert(owner.exportState.seq === sequence && owner.exportState.phase !== 'done', 'Invalid export cursor.', 'CONFLICT');
                 const state = { ...owner.exportState }; let frame; let binary; let blobId; let chunkIndex;
                 while (!frame) {
-                    if (state.phase === 'header') { frame = { type: 'header', seq: sequence, kind: 'execution-export', schemaVersion: 3 }; state.phase = 'records'; }
+                    if (state.phase === 'header') { frame = { type: 'header', seq: sequence, kind: 'execution-export', schemaVersion: SCHEMA_VERSION }; state.phase = 'records'; }
                     else if (state.phase === 'records') {
                         const row = await tx.get('records', key(snapshotId, state.record));
                         if (!row) { state.phase = 'blobs'; continue; }
@@ -280,21 +306,15 @@ export function createTransfers(data, inspection, limits) {
                         state.offset += binary.length;
                         if (frame.final) { state.record++; state.offset = 0; }
                     } else if (state.phase === 'blobs') {
-                        let rows;
-                        if (state.currentBlob) rows = [await tx.get('records', key(snapshotId, 'export-blob', state.currentBlob))];
-                        else {
-                            const previous = state.blobAfter ? await tx.get('records', key(snapshotId, 'export-blob', state.blobAfter)) : null;
-                            assert(!state.blobAfter || previous, 'Export cursor data is missing.', 'DATA_UNAVAILABLE');
-                            rows = await tx.find('records', { namespace, ownerId: snapshotId, kind: 'export-blob',
-                                ordinal: { gt: previous?.ordinal ?? -1 } }, { limit: 1, order: ['ordinal'] });
-                        }
-                        if (!rows[0]) { state.phase = 'end'; continue; }
-                        const ref = rows[0].ref; blobId = ref.id; chunkIndex = state.chunk;
+                        if (state.blobOrdinal === state.blobCount) { state.phase = 'end'; continue; }
+                        const row = await tx.get('records', key(snapshotId, 'export-blob', state.blobOrdinal));
+                        assert(row?.ordinal === state.blobOrdinal, 'Export cursor data is missing.', 'DATA_UNAVAILABLE');
+                        const ref = row.ref; blobId = ref.id; chunkIndex = state.chunk;
                         binary = (await tx.get('chunks', key(blobId, chunkIndex)))?.data;
                         assert(binary, 'Snapshot data is missing.', 'DATA_UNAVAILABLE');
                         frame = { type: 'chunk', seq: sequence, sha256: ref.sha256, index: chunkIndex };
-                        state.chunk++; state.currentBlob = ref.sha256;
-                        if (state.chunk * CHUNK_BYTES >= ref.bytes) { state.blobAfter = ref.sha256; state.currentBlob = null; state.chunk = 0; }
+                        state.chunk++;
+                        if (state.chunk * CHUNK_BYTES >= ref.bytes) { state.blobOrdinal++; state.chunk = 0; }
                     } else { frame = { type: 'end', seq: sequence, frameCount: sequence, checksum: state.hash }; state.phase = 'done'; }
                 }
                 return { state, frame, binary, blobId, chunkIndex };

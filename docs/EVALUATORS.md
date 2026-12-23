@@ -9,54 +9,64 @@ application policies that decide whether an output should be delivered.
 | Selection | Authority |
 | --- | --- |
 | Flow | The SDK caller names `flow`; an incoming endpoint/source binds its permitted flow. |
-| Evaluator | The flow's `evaluator` names one registered instance. |
+| Request or event | The flow's `evaluator` names one registered instance. An event also requires a `template`. |
+| Saved result | The flow's `validator` takes precedence over the evaluator's `validateSaved` method. |
 | Provider/model inside an evaluator | The evaluator's configuration or an explicitly configured router. |
 | Output recipients | The flow's connections and their conditions, policies, and projections. |
 
-`kind: 'request'` validates and evaluates the supplied request. `kind: 'event'` first maps
-the event through the flow's request projection. `kind: 'result'` validates existing evidence
-and skips evaluation. Registering multiple evaluators does not automatically choose between
-them, and application decision policies do not select the evaluator for the current task.
+Set `inputs` to the kinds your flow accepts. Omitting it enables `request`, `event` and
+`result` together, so the flow must satisfy all three requirements at startup. A flow with
+`inputs: ['result']` and a validator can omit `evaluator` entirely. Registering multiple
+evaluators does not automatically choose between them.
 
 ## Built-in Bridge adapters
 
-The embedded SDK exports these adapters:
+Import the adapters from `@fayegram-ai/decision-bridge-connectors`. Pass the
+client or router you created with the corresponding Decision Bridge factory.
 
-| Adapter | Supplied object |
+| Adapter | Factory | Import the factory from |
+| --- | --- | --- |
+| `decisionEvaluator(bridge)` | `createBridge` | `@fayegram-ai/decision-bridge` |
+| `extractionEvaluator(provider)` | `createExtractionProvider` | `@fayegram-ai/decision-bridge/extraction` |
+| `routedDecisionEvaluator(router)` | `createDecisionRouter` | `@fayegram-ai/decision-bridge/routing` |
+| `routedExtractionEvaluator(router)` | `createExtractionRouter` | `@fayegram-ai/decision-bridge/routing` |
+
+The Node configuration layer constructs built-in evaluators from their trusted `options`.
+Set the flow's `operation` to `extraction` for both direct and routed extraction.
+The default flow operation is `decision`.
+
+| Evaluator `type` | Provider selection in Node configuration |
 | --- | --- |
-| `decisionEvaluator(bridge)` | A public Bridge instance. |
-| `extractionEvaluator(provider)` | A public extraction provider. |
-| `routedDecisionEvaluator(router)` | A public decision router. |
-| `routedExtractionEvaluator(router)` | A public extraction router. |
+| `decision` | Set `options.provider.type` to a native decision provider or a generative preset (`openai-compatible`, `anthropic` or `openrouter`). |
+| `extraction` | Set `options.provider.type` to `cloudflare-extraction` or `openrouter-extraction`. |
+| `routing` | Set `options.operation` to match the flow (default `decision`). Specify a native `config.type` on each concrete route. The router filters candidates by operation. |
 
-The Node configuration layer constructs built-in evaluator types `decision`, `extraction`,
-and `routing` from their trusted `options`. A `decision` instance constructs a Bridge and
-its provider within the CLI/service process. These adapters consume the installed
-Decision Bridge package through its public exports.
+For `decision` and `extraction`, `options` accepts only `provider` and an optional
+`revision`. Put `model`, `fallbackModel` and `allowModelFallback` inside `options.provider`.
+The runner rejects misplaced settings at startup.
 
-Decision Bridge defines provider request, response, media and model contracts.
-Its decoder selects the native fields for the common result. The adapters retain
-those fields, including usage metadata. The Connector applies its own data limits,
-saved schema 3 and routing policies.
-Anthropic output defaults follow the effective request model; omitting
-`responseFormat` allows Core to choose JSON schema for models that do not support
-forced tools. An explicitly incompatible tool format fails before dispatch.
-See [credential configuration](NODE.md#configuration) for environment aliases and
-isolated configured runners.
+Direct adapters implement `validateSaved`. Routed adapters require a separate
+validator to accept saved results or [recover a successful evaluation](ARCHITECTURE.md#state-and-recovery).
+Configure it before admitting work, even on a request-only flow that needs recovery.
+
+Direct decision evaluators in Node configuration reuse the provider's validation
+settings for saved results. When embedding `decisionEvaluator`, pass
+`validationOptions: request => provider.getResultValidationOptions?.(request.model) ?? {}`
+if the provider specifies a probability precision policy. A flow-level validator
+takes over these checks. See [saved model evidence](DATA.md#saved-model-evidence).
+
+See [credential configuration](NODE.md#configuration) for environment aliases
+and control over which credentials a configured runner can read.
 
 The `live` result validator and [Live controller integrations](INTEGRATIONS.md#live) handle
 incoming native notifications separately from request evaluation.
 
 ### Provider requests on Cloudflare Workers
 
-Decision Bridge 0.1.10 uses `redirect: 'error'` in its default HTTP transport.
-For a Worker with a compatibility date before `2026-12-22`, enable
-`fetch_redirect_error`. For dates on or after `2026-12-22`, the flag is
-enabled by default. When it is disabled, Workers rejects the
-provider request before dispatch. See [Cloudflare's compatibility flags](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#reject-redirects-in-fetch).
-
-Direct Workers AI bindings use `env.AI.run()`. Both these bindings and
-[outgoing webhooks](INTEGRATIONS.md#http-delivery) work without this flag.
+For evaluators using Decision Bridge's default HTTP transport, check that
+[`fetch_redirect_error`](https://developers.cloudflare.com/workers/configuration/compatibility-flags/#reject-redirects-in-fetch)
+is enabled. Direct Workers AI bindings and [Connector webhooks](INTEGRATIONS.md#http-delivery)
+work without that flag.
 
 ## External evaluators
 
@@ -122,7 +132,7 @@ For CLI/service use, an evaluator extension module exports a versioned factory w
 
 ```json
 {
-    "schemaVersion": 3,
+    "schemaVersion": 4,
     "extensions": [
         { "kind": "evaluator", "name": "external", "module": "./external-evaluator.mjs" }
     ],
@@ -139,151 +149,109 @@ The extension supplies `apiVersion`, `revision`, an options schema, and `create`
 Module paths are relative to the configuration file. Provider credentials belong in
 trusted client/configuration setup, outside submitted task data.
 
+## Model selection
+
+1. Specify `options.provider.type` for direct decision and extraction evaluators
+   and `config.type` on concrete routes. For Cloudflare extraction, set the type
+   to `cloudflare-extraction`.
+2. Decide which calls need a fixed model. Set `options.provider.model` on a
+   direct evaluator or `model` on a route to bind it. An explicit request must
+   agree under that provider's alias rules. Omit the binding to let requests
+   or individual batch rows choose a compatible model.
+3. Check [provider defaults](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/README.md#model-selectors)
+   for requests that omit `model`. Before importing or reprocessing results,
+   verify that they contain the [required model metadata](DATA.md#saved-model-evidence).
+4. For native OpenRouter integrations that require the alpha endpoints, set
+   `protocol: 'alpha'` explicitly in the [evaluator or route](#native-openrouter-and-extraction-contracts).
+
+For a provider without a default, set `options.provider.fallbackModel` or the
+route's `fallbackModel` to supply a model when the caller omits it. The
+[fallback permission](NODE.md#configuration) controls that choice. Disabling it
+leaves explicit selections and provider defaults available.
+
 ## Provider and model routing
 
 Use a routed evaluator when a single flow should choose among compatible configured targets.
 In the SDK, construct a router from `@fayegram-ai/decision-bridge/routing` and wrap it with
 `routedDecisionEvaluator` or `routedExtractionEvaluator`. Their `callOptions` can set a
 concrete `route`, narrow `candidates`, supply `labels`, and configure ambiguity callbacks.
-The Node `routing` evaluator requires `options.routing.defaultRoute`. The `options.operation`
-setting defaults to `decision`. Set it to `extraction` for extraction flows.
+The Node `routing` evaluator requires `options.routing.defaultRoute`.
 
-A concrete route selects its target directly. Experimental `auto` mode considers only
-declared candidates. It filters for enabled/configured targets, operation/request
-capabilities, explicit constraints, and cooldowns. Deterministic policy uses matching
-rules and priorities. Decision-assisted policy can invoke a configured selector with
-explicit acceptance thresholds. An unresolved choice can request configured clarification
-or fail with a routing error. Inspect routing diagnostics and evaluate the policy with
-representative requests before relying on automatic selection.
+For example, the following `options.routing` value binds a named route to
+Gemini Decision 1. Set `inputs: ['request']` on the flow that uses this
+`routing` evaluator. The provider reads its credentials from the runner environment.
 
-For native OpenRouter decision and extraction requests, automatic routing can
-filter candidates by the input types advertised in the model catalog.
-Execution fetches the catalog when needed and caches it in memory for eight hours
-by default. A named route or an explicit request model bypasses discovery. In Node
-configuration, set `options.routing.routes.auto.openRouterCatalog` to `false` to disable
-discovery or supply `{ "ttlMs": 7200000 }` to refresh after two hours. See the
-[OpenRouter catalog guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/ROUTING.md#openrouter-catalog).
+```json
+{
+    "defaultRoute": "review",
+    "routes": {
+        "review": {
+            "model": "gemini-decision-1",
+            "config": { "type": "gemini-decisions" }
+        }
+    }
+}
+```
+
+Set `model` and `fallbackModel` on the route alongside `config`.
+Set `allowModelFallback` on the router.
+
+For automatic selection, configure `options.routing.routes.auto`. See the
+[Decision Bridge routing guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/docs/guides/ROUTING.md)
+for selection rules, catalog discovery and failover. Changing routing rules
+can affect [which workers can claim pending jobs](ARCHITECTURE.md#identity-and-authority).
 
 When the Node routing evaluator finds no eligible route before calling a model,
 the execution can settle as `failed` with `NO_ELIGIBLE_ROUTE`. Check the error's
 routing diagnostics for the candidate outcomes.
 
-The router consumes its own provider/route contract. Adding an arbitrary external evaluator
-to the Connector registry does not add a router candidate. Adapt that service to the router's
-contract, select separate flows explicitly, or implement selection within a custom evaluator.
-There is no default policy that infers which of all registered evaluators is best for a task.
+To include an external service in routing, adapt it to the router's provider
+contract. You can also bind separate flows to different evaluators or implement
+selection in a custom evaluator.
 
 ## Gemini decisions and common media
 
-Native Gemini decisions use the existing `decision` evaluator and
-decision routing configuration. Select `provider.type: 'gemini-decisions'`; the default
-model is `gemini-decision-1`. The [Gemini configuration](../examples/gemini.config.json)
-resolves `DECISION_BRIDGE_GEMINI_API_KEY` through an explicit `$env` reference. After
-[copying the examples](../README.md#run-the-offline-example), run the
-[sample task](../examples/gemini-task.json) from the application directory:
+To run the [sample task](../examples/gemini-task.json), [copy the examples](../README.md#run-the-offline-example)
+and set `DECISION_BRIDGE_GEMINI_API_KEY`. The [configuration](../examples/gemini.config.json)
+sets `options.provider.type` to `gemini-decisions` and reads the key through `$env`.
 
-```text
+```sh
 npx decision-bridge-connectors run --config connector-examples/gemini.config.json --input connector-examples/gemini-task.json
 ```
 
-Flows use Core's common request/result contracts. Ordered `input` can contain PDF
-documents, remote audio/video, and remote images with explicit `mimeType`. Image
-`resolution` accepts `low`, `medium`, `high`, or `ultra_high`; video accepts `low`,
-`medium`, or `high`. Inline media uses `dataUrl`; remote audio/video uses HTTPS `url`
-and `mimeType`, while PDF documents use `dataUrl` or HTTPS `url`. Provider capabilities
-and MIME validation still apply. For example:
-
-```js
-const request = {
-    input: [
-        { type: 'document', url: 'https://example.com/report.pdf' },
-        { type: 'image', url: 'https://example.com/photo.jpg', mimeType: 'image/jpeg', resolution: 'ultra_high' },
-    ],
-    questions: { consistent: { type: 'noul', instructions: 'Are the materials consistent?' } },
-};
-```
-
-CLI JSONL batch submits ordinary Gemini decision calls through the same flow. See
-Core's [Gemini guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/GEMINI_DECISIONS.md)
-for provider MIME support and transport budgets.
-
-Explicit resolution produces Core result `meta.schemaVersion: 8`. Documents, remote
-audio/video or explicit remote-image MIME metadata produce version 7 when resolution
-is absent. Existing input forms keep their previous versions. Connector executions,
-configuration and transfers continue to use saved schema 3. Saved-result validation,
-reprocessing and imports retain the Core result version independently.
-
-Gemini results preserve native probabilities, score legends, confidence metadata,
-modality usage and prompt feedback. The configured decision evaluator reuses the
-provider's saved-result validation policy. Embedded applications should pass that
-policy using the `validationOptions` resolver described below. Provider errors retain
-their code and available safety diagnostics under the normal reconciliation rules.
-
-Connector [data limits](DATA.md#limits-and-storage) remain independent: 1 MiB by default,
-up to 64 MiB and 500,000 nodes per application value. Gemini's larger SDK node/request
-budgets do not raise those limits. Configuration and transport limits also apply;
-for example, CLI input remains bounded independently of the store. Direct decision
-adapters perform provider preflight before admission; routed evaluators inspect route
-eligibility first, with remaining provider-specific validation during evaluation.
-
-Applications own media access, Files API uploads, processing readiness and deletion.
-The Connector forwards supplied references through Core and performs no Files lifecycle
-management. Gemini decision calls, extraction and Live controller integration retain
-their separate contracts.
+Place media inputs in the task's `request` using the
+[Decision Bridge Gemini request format](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/docs/guides/GEMINI_DECISIONS.md).
+The CLI and [Connector storage limits](DATA.md#limits-and-storage) apply even
+when the provider accepts larger requests.
 
 ## Native OpenRouter and extraction contracts
 
-Native OpenRouter decisions work through `decisionEvaluator` and configured
-decision routes. Native Extractions work through `extractionEvaluator` and
-extraction routes. Node `extraction` evaluator options accept
-`provider: { type: "openrouter-extraction", model: "VENDOR/MODEL", ... }`; an
-omitted provider type continues to select Cloudflare. Credentials use the
-existing environment-reference configuration mechanism.
+Set `options.provider.type` on a direct evaluator or `config.type` on a route.
+Use `openrouter-decisions` for native decisions and `openrouter-extraction`
+for extraction. The `openrouter` preset selects chat completions.
 
-The Node decision factory reuses the provider's result-validation policy for
-saved results, including probability rounding. For an embedded Bridge, pass
-`validationOptions: request => provider.getResultValidationOptions?.(request.model) ?? {}`
-to `decisionEvaluator` when the provider declares a precision policy.
+Set an explicit protocol at `options.provider.protocol` or `config.protocol`
+if the connection requires one. See the [Decision Bridge OpenRouter guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/docs/guides/OPENROUTER_NATIVE.md)
+for protocol defaults and request formats.
 
-An extraction provider supplies `validate`, `extract` and synchronous
-`validateResult(result, request)`. Saved admission and reprocessing use that
-validator without inference. It checks the configured provider and model plus
-the field response contract. OpenRouter preserves omitted `truncated` and
-nullable `state_text`; Cloudflare continues to require `truncated`.
+For direct extraction, `extractionEvaluator(provider)` requires `extract` and
+synchronous `validate(request)` and `validateResult(result, request)` methods.
+Saved submissions and reprocessing check the original request against the
+destination model binding and fallback permission without inference. If you wrap
+a built-in provider, preserve both validation methods and their return values.
+Lowering `maxRequestBytes` limits new dispatches and still permits replay of
+a larger saved request.
 
 ### Cloudflare extraction
 
-Cloudflare extraction defaults to `clairic`. Set the provider model to `clairic-flash`
-to use Flash when a request omits `model`. Requests can also use the fully qualified
-`@cf/cloudflare/clairic` and `@cf/cloudflare/clairic-flash` selectors. Both models
-accept inline PDFs in the extraction request's `documents` array. For a flow named
-`extract` with a Cloudflare extraction evaluator, submit the encoded PDF and the fields
-to extract.
+Set the flow's `operation` and the evaluator's `type` to `extraction`.
+Set `options.provider.type` to `cloudflare-extraction` on the direct evaluator.
+Keep the `horizon` on each forecast field when submitting saved results.
+See the [Decision Bridge extraction guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.11/docs/guides/EXTRACTION.md)
+for the contents of the task's `request`.
 
-```js
-import { readFile } from 'node:fs/promises';
-
-const pdf = await readFile('invoice.pdf');
-const report = await runner.run({
-    flow: 'extract',
-    kind: 'request',
-    request: {
-        model: 'clairic-flash',
-        documents: [{ content_type: 'application/pdf', base64: pdf.toString('base64') }],
-        fields: { total: { type: 'number' } },
-    },
-});
-```
-
-Both Clairic models also accept computed fields,
-booleans, enums, objects, and lists of structured rows. Images can specify
-clockwise rotation. The encoded request must fit both Connector input limits
-and Core's attachment limits. Cloudflare responses can contain null spans.
-See the [Core extraction guide](https://github.com/Fayegram-AI/decision-bridge/blob/decision-bridge-v0.1.10/docs/guides/EXTRACTION.md)
-for field examples, attachment limits, and response metadata.
-
-Configured direct Cloudflare evaluators check queued requests against the provider's
-limits before the worker records invocation. For the same check in an embedded runner,
-pass an unmodified `CloudflareExtractionProvider` from the same Decision Bridge module
-instance the Connector uses to `extractionEvaluator`. Other evaluators use their
-configured dispatch path.
+Configured direct Cloudflare evaluators check queued requests before the worker
+records invocation. A rejection at this stage [fails the evaluation](ARCHITECTURE.md#state-and-recovery)
+without calling the provider. For the same check in an embedded runner, pass
+an unmodified `CloudflareExtractionProvider` from the same Decision Bridge
+module instance the Connector uses to `extractionEvaluator`.

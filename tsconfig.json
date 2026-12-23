@@ -11,5 +11,5 @@
     "skipLibCheck": false,
     "noEmit": true
   },
-  "include": ["src/**/*.d.mts", "test/types.mts"]
+  "include": ["src/**/*.d.mts", "test/types.mts", "test/package-types.mts"]
 }

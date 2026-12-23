@@ -4,15 +4,23 @@ import { LIMITS, normalizeSubmission, RECORD_VERSION } from './flows.mjs';
 import { validateSavedValue } from './reconciliation.mjs';
 import { registeredEntry } from './registry.mjs';
 import { captureAggregateEvent } from './aggregation-values.mjs';
+import { captureSubmission } from './input-capture.mjs';
+
+/** Bind the submission before flow compilation or asynchronous validation can yield. */
+export function captureInput(input, maxBytes, aggregateField) {
+    try {
+        assert(isRecord(input), 'Submission must be an object.');
+        return captureSubmission(input, maxBytes, aggregateField);
+    } catch (error) { throw invalidInput(error); }
+}
 
 /** Build immutable work before admission; result validation never invokes inference. */
 async function prepareInput(input, { flows, options, source, namespace, lineage, evaluationId, validationRequest, aggregateRequest, aggregateEvent,
     policyOnly = false, admissionOwner, signal, maxBytes = LIMITS.maxBytes }) {
-    assert(isRecord(input), 'Submission must be an object.');
-    const selected = Object.getOwnPropertyDescriptor(input, 'flow')?.value;
+    const selected = input.flow;
     const plan = typeof selected === 'string' && Object.hasOwn(flows, selected) ? flows[selected] : undefined;
     const aggregateField = aggregateEvent ? 'event' : aggregateRequest && validationRequest === undefined ? 'request' : undefined;
-    const submission = normalizeSubmission(input, plan, source, namespace, maxBytes, aggregateField);
+    const submission = normalizeSubmission(input, plan, source, namespace);
     if (aggregateRequest && validationRequest !== undefined) validationRequest = captureAggregateEvent(validationRequest, maxBytes);
     const createdAt = Date.now();
     const taskId = id('task');
@@ -20,18 +28,18 @@ async function prepareInput(input, { flows, options, source, namespace, lineage,
         flow: plan.id, flowRevision: plan.revision, state: 'active', createdAt, updatedAt: createdAt,
         input: submission, plan, evaluationId: evaluationId ?? id('evaluation'), policyOnly, policies: {}, errors: [],
         evidenceAt: submission.evidenceAt ?? new Date(createdAt).toISOString(),
-        lineage: lineage ?? { rootId: taskId, depth: 0, path: [] },
+        lineage: lineage === undefined
+            ? { rootId: taskId, parentId: null, depth: 0, path: [], maxDepth: plan.maxDepth, maxExecutions: plan.maxExecutions }
+            : { ...lineage, parentId: lineage.path.at(-1), maxDepth: Math.min(lineage.maxDepth, plan.maxDepth),
+                maxExecutions: Math.min(lineage.maxExecutions, plan.maxExecutions) },
         ...(aggregateEvent ? { aggregateEvent: true } : {}),
         ...(aggregateField === 'request' ? { aggregateInputRequest: true } : {}),
         ...(admissionOwner ? { admissionOwner } : {}),
         fingerprint: await fingerprintFields({ ...submission, ...(validationRequest === undefined ? {} : { validationRequest }) },
             [aggregateField, aggregateRequest ? 'validationRequest' : undefined]) };
-    assert(task.lineage.depth < plan.maxDepth, 'Flow chain depth reached.', 'RESOURCE_LIMIT');
     task.rootId = task.lineage.rootId;
-    task.lineage = { ...task.lineage, parentId: task.lineage.path.at(-1) ?? null,
-        maxDepth: Math.min(task.lineage.maxDepth ?? plan.maxDepth, plan.maxDepth),
-        maxExecutions: Math.min(task.lineage.maxExecutions ?? plan.maxExecutions, plan.maxExecutions) };
     assert(task.lineage.depth < task.lineage.maxDepth, 'Inherited flow chain depth reached.', 'RESOURCE_LIMIT');
+    assert(task.lineage.depth < task.lineage.maxExecutions, 'Inherited flow chain execution limit reached.', 'RESOURCE_LIMIT');
     if (submission.kind !== 'result') {
         const wholeAggregate = aggregateEvent && (plan.template?.$path === '$' || plan.template?.$path === '');
         const request = submission.kind !== 'event' ? submission.request : wholeAggregate ? submission.event :

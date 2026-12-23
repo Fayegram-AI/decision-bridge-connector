@@ -6,8 +6,8 @@ import { chainHash, EMPTY_HASH, FRAME_BYTES, frameShape, parseFrames, wireBytes 
 
 const options = { validators: { saved: { revision: '1', validate: value => value } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'saved' } } };
-const header = { type: 'header', seq: 0, kind: 'execution-export', schemaVersion: 3 };
-const metadata = { id: 'task-1', namespace: 'default', flow: 'a', schemaVersion: 3, evidenceAt: '2026-01-01T00:00:00Z' };
+const header = { type: 'header', seq: 0, kind: 'execution-export', schemaVersion: 4 };
+const metadata = { id: 'task-1', namespace: 'default', flow: 'a', schemaVersion: 4, evidenceAt: '2026-01-01T00:00:00Z' };
 const record = bytes => ({ type: 'record', seq: 1, entity: 'task', recordId: 'task-1', index: 0, final: true,
     data: bytes.toString('base64') });
 

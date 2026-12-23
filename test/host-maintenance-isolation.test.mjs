@@ -1,12 +1,14 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createHost } from '../src/node/host.mjs';
+import { createRunner } from '../src/index.mjs';
 import { bounded, ConnectorError } from '../src/util.mjs';
 
 test('worker and rule failures cannot starve independent aggregation or retention maintenance', async () => {
     let recovered = 0; let healthy = 0; let maintained = 0;
-    const runner = { ready: Promise.resolve(), async tick() { throw new Error('Worker unavailable'); },
+    const runner = { ...runnerSchema, ready: Promise.resolve(), async tick() { throw new Error('Worker unavailable'); },
         async recover() { if (++recovered > 1) throw null; }, async maintain() { maintained++; }, async close() {}, async inspect() { return {}; } };
     const host = await createHost({ runner, pollMs: 5, maintenanceMs: 1000, aggregators: {
         blocked: { async flush() { throw new ConnectorError('RESOURCE_LIMIT', 'Blocked emission'); } },
@@ -23,7 +25,7 @@ test('worker and rule failures cannot starve independent aggregation or retentio
 
 test('host readiness recovers per activity while retaining its diagnostic history', async () => {
     let ticks = 0; let recovered = 0; let flushed = 0; let maintained = 0;
-    const runner = { ready: Promise.resolve(), async tick() { if (++ticks === 1) throw new Error('Transient worker failure'); },
+    const runner = { ...runnerSchema, ready: Promise.resolve(), async tick() { if (++ticks === 1) throw new Error('Transient worker failure'); },
         async recover() { if (++recovered === 2) throw null; }, async maintain() { if (++maintained === 1) throw new Error('Transient retention failure'); },
         async close() {}, async inspect() { return {}; } };
     const host = await createHost({ runner, pollMs: 1, maintenanceMs: 1, aggregators: { one: {
@@ -39,18 +41,26 @@ test('host readiness recovers per activity while retaining its diagnostic histor
 test('rejected messages do not poison readiness while a stopped source remains unready', async () => {
     for (const stopped of [false, true]) {
         let admitted = 0; let rejected = 0;
-        const runner = { ready: Promise.resolve(), async submit() { if (++admitted === 1) throw new Error('Rejected message'); return { taskId: 'accepted' }; },
-            async close() {}, async inspect() { return {}; } };
-        const host = await createHost({ runner, role: 'ingress', sources: { input: { async *open() {
+        const service = createRunner({ validators: { v: { revision: '1', validate: value => value } },
+            flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
+        const runner = { ...service, async submit(...args) {
+            if (++admitted === 1) throw new Error('Rejected message');
+            return service.submit(...args);
+        } };
+        const host = await createHost({ runner, role: 'ingress', sources: { input: { health: () => ({ ready: true }), async *open() {
             if (stopped) throw new Error('Source stopped');
-            yield { input: { kind: 'event', event: 1 }, reject() { rejected++; } };
-            yield { input: { kind: 'event', event: 2 } };
+            yield { input: { flow: 'a', kind: 'result', result: 1 }, reject() { rejected++; } };
+            yield { input: { flow: 'a', kind: 'result', result: 2 } };
         } } } });
         try {
             await bounded(async () => { while (!(await host.health()).errors.length || !stopped && admitted < 2) await sleep(5); }, { timeoutMs: 1000 });
             const health = await host.health(); assert.equal(health.ready, !stopped);
             assert.equal(Object.hasOwn(health.failures, 'source:input'), stopped);
-            if (!stopped) { assert.equal(admitted, 2); assert.equal(rejected, 1); }
-        } finally { await host.close(); }
+            if (!stopped) {
+                await bounded(async () => { while (!(await service.list()).items.length) await sleep(5); }, { timeoutMs: 1000 });
+                assert.equal(admitted, 2); assert.equal(rejected, 1);
+                assert.equal((await host.health()).errors.length, 1);
+            }
+        } finally { await host.close(); await service.close(); }
     }
 });

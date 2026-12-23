@@ -9,7 +9,7 @@ import { join } from 'node:path';
 test('CLI cancellation closes an owned MCP process before its handshake timeout', { timeout: 12000 }, async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-mcp-startup-'));
     try {
-        const config = { schemaVersion: 3, connectors: { m: { type: 'mcp', options: { transport: 'stdio',
+        const config = { schemaVersion: 4, connectors: { m: { type: 'mcp', options: { transport: 'stdio',
             command: process.execPath, args: ['-e', 'setInterval(()=>{},1000)'], tool: 'fixture', timeoutMs: 60000 } } },
         validators: { v: { type: 'schema', options: { schema: {} } } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
         await writeFile(join(directory, 'config.json'), JSON.stringify(config));

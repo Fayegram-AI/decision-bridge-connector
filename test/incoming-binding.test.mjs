@@ -11,7 +11,7 @@ import { createIncoming } from '../src/node/incoming.mjs';
 import { createRedisSource } from '../src/integrations/redis-source.mjs';
 import { createSQLiteStore } from '../src/storage/sqlite.mjs';
 
-const configuration = { schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
+const configuration = { schemaVersion: 4, validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
 
 test('built-in incoming constructors reject malformed binding shapes before consuming input', async () => {

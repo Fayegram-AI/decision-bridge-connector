@@ -18,7 +18,7 @@ for (const first of ['update', 'retirement']) test(`PostgreSQL ${first} orders a
         const client = await pool.connect();
         return { release: () => client.release(), async query(sql, parameters) {
             const groupGate = sql.includes('pg_advisory_xact_lock(hashtext($1))') && parameters?.[0] === recordId;
-            const groupRead = sql.startsWith('SELECT value,data FROM dbc3_aggregates WHERE id=$1') && parameters[0] === recordId;
+            const groupRead = sql.startsWith('SELECT value,data FROM dbc4_aggregates WHERE id=$1') && parameters[0] === recordId;
             if (observe && groupGate && role === 'updater') updaterGate = true;
             if (observe && groupGate && role === (first === 'update' ? 'maintenance' : 'updater')) waiting.resolve();
             // A retiring writer now also blocks the protected hydration read.
@@ -68,7 +68,7 @@ for (const first of ['update', 'retirement']) test(`PostgreSQL ${first} orders a
             assert.equal(await updater.aggregate(namespace, 'first', value => value), null);
             assert.deepEqual((await updater.aggregate(namespace, 'second', value => value)).evidence, ['second']);
         }
-        const { rows } = await pool.query('SELECT count(*)::int AS count FROM dbc3_aggregates WHERE namespace=$1 AND ruleId=$2', [namespace, 'one']);
+        const { rows } = await pool.query('SELECT count(*)::int AS count FROM dbc4_aggregates WHERE namespace=$1 AND ruleId=$2', [namespace, 'one']);
         assert.equal(rows[0].count, 1);
     } finally {
         observe = false; releaseRead.resolve(); releaseRetirement.resolve();

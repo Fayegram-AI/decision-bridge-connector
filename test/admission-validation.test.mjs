@@ -105,6 +105,19 @@ test('nested retry and dependency settings fail before admission and valid depen
     } finally { release.resolve(); await runner.close(); }
 });
 
+test('all flow definitions are captured before asynchronous compilation', async () => {
+    const options = configuration();
+    options.flows.b = { ...options.flows.a, revision: 'configured' };
+    const runner = createRunner(options);
+    options.flows.b.revision = 'changed';
+    options.flows.b.connections[0].required = false;
+    try {
+        const { b } = await runner.ready;
+        assert.equal(b.revision, 'configured');
+        assert.equal(b.connections[0].required, true);
+    } finally { await runner.close(); }
+});
+
 test('unusable extensions, mismatched operations and invalid timer/settings contracts fail at startup', async () => {
     const invalid = [
         options => { delete options.evaluators.e.revision; },
@@ -117,6 +130,12 @@ test('unusable extensions, mismatched operations and invalid timer/settings cont
         options => { options.policies = { p: { revision: '1', execute: true } }; options.flows.a.policies = { p: { type: 'module', name: 'p' } }; },
         options => { options.transforms = { t: { revision: '1', execute: true } }; options.flows.a.connections[0].transforms = [{ type: 'module', name: 't' }]; },
         options => { options.flows.a.timeoutMs = 2147483648; },
+        options => { options.flows.a.inputs = 'result'; },
+        options => { options.flows.a.policies = []; },
+        options => { options.flows.a.overrides = {}; },
+        options => { options.flows.a.maxExecutions = null; },
+        options => { options.flows.a.connections[0].revision = 1; },
+        options => { options.flows.a.connections[0].ordering = false; },
         options => { options.flows.a.connections[0].timeoutMs = 2147483648; },
         options => { options.flows.a.locked = { deadlineAt: 'not a date' }; },
         options => { options.flows.a.defaults = { correlationId: 1 }; },

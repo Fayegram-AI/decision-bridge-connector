@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from '../contracts.mjs';
 import { resolve, dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { hostname } from 'node:os';
@@ -20,7 +21,7 @@ import { createExtensionLoader, EXTENSION_LOADER } from './extension-loader.mjs'
 import { canonicalModule } from './extension-resolution.mjs';
 import { createConfiguredRedisConnector } from './redis-connector.mjs';
 import { aggregationBinding, SOURCE_BINDING, validateSourceBinding } from './source-recovery.mjs';
-import { providerCredentials, routingCredentials } from './provider-credentials.mjs';
+import { modelContract, providerSettings, routingSettings } from './provider-settings.mjs';
 
 const objectSchema = { type: 'object' };
 const storageIdentities = new WeakMap();
@@ -36,7 +37,7 @@ export function validateConfig(input) {
     const config = snapshot(input, { maxBytes: 4 * 1024 * 1024 });
     keysOnly(config, ['schemaVersion', 'namespace', 'workerId', 'placements', 'limits', 'store', 'extensions', 'evaluators',
         'validators', 'policies', 'transforms', 'connectors', 'flows', 'incoming', 'host', 'aggregations'], 'Configuration');
-    assert(config.schemaVersion === 3, 'Configuration schemaVersion must be 3. Use fresh state; older schemas are unsupported.', 'UNSUPPORTED_SCHEMA');
+    assert(config.schemaVersion === SCHEMA_VERSION, `Configuration schemaVersion must be ${SCHEMA_VERSION}.`, 'UNSUPPORTED_SCHEMA');
     runnerIdentity(config);
     assert(isRecord(config.flows), 'Named flows are required.');
     for (const key of ['evaluators', 'validators', 'policies', 'transforms', 'connectors', 'incoming']) {
@@ -110,31 +111,39 @@ export async function createConfiguredRunner(input, { baseDir = process.cwd(), e
     }
     const define = (kind, name, create, schema = objectSchema) => registry.register(kind, name, { apiVersion: 1, revision: '1', schema, create });
     const path = value => value === ':memory:' ? value : resolve(baseDir, value);
-    const createBackend = settings => {
-        const options = providerCredentials(settings, env);
-        return ['openai-compatible', 'openrouter', 'anthropic'].includes(options?.type)
-            ? createGenerativeProvider(options) : createProvider(options);
+    // Associate selection rules with built-in evaluators only.
+    const modelContracts = new WeakMap();
+    const bindModelContract = (evaluator, options) => {
+        modelContracts.set(evaluator, modelContract(options));
+        return evaluator;
     };
     define('store', 'memory', settings => createMemoryStore({ ...settings, ...config.limits }));
     define('store', 'sqlite', async settings => (await import('../storage/sqlite.mjs')).createSQLiteStore(path(settings.path), config.limits));
     define('store', 'postgres', async settings => (await import('../storage/postgres.mjs')).createPostgresStore({ ...settings, ...config.limits }));
     define('evaluator', 'decision', settings => {
-        const provider = createBackend(settings.provider);
-        return decisionEvaluator(createBridge({ provider }), { revision: settings.revision ?? '1',
+        const options = providerSettings(settings, env);
+        const provider = ['openai-compatible', 'openrouter', 'anthropic'].includes(options.type)
+            ? createGenerativeProvider(options) : createProvider(options);
+        const evaluator = decisionEvaluator(createBridge({ provider }), { revision: settings.revision ?? '1',
             validationOptions: request => provider.getResultValidationOptions?.(request.model) ?? {} });
+        return bindModelContract(evaluator, options);
     });
-    define('evaluator', 'extraction', settings => extractionEvaluator(createExtractionProvider(providerCredentials({ type: 'cloudflare-extraction', ...settings.provider }, env)), { revision: settings.revision ?? '1' }));
+    define('evaluator', 'extraction', settings => {
+        const options = providerSettings(settings, env);
+        const evaluator = extractionEvaluator(createExtractionProvider(options), { revision: settings.revision ?? '1' });
+        return bindModelContract(evaluator, options);
+    });
     define('evaluator', 'routing', settings => {
         keysOnly(settings, ['operation', 'routing', 'revision'], 'Routing evaluator settings');
         const { operation = 'decision' } = settings;
         const revision = settings.revision ?? '1';
         assert(['decision', 'extraction'].includes(operation), 'Routing evaluator operation must be decision or extraction.');
-        const routing = routingCredentials(settings.routing, env);
+        const routing = routingSettings(settings.routing, env);
         assert(typeof routing?.defaultRoute === 'string', 'Configured routing requires a defaultRoute.');
         const evaluator = operation === 'extraction'
             ? routedExtractionEvaluator(createExtractionRouter(routing), { revision })
             : routedDecisionEvaluator(createDecisionRouter(routing), { revision });
-        return Object.freeze({ ...evaluator, async execute(request, context) {
+        const configured = Object.freeze({ ...evaluator, async execute(request, context) {
             try { return await evaluator.execute(request, context); }
             catch (error) {
                 // Declarative routers have no application callbacks. Preserve uncertainty after any model call.
@@ -145,6 +154,7 @@ export async function createConfiguredRunner(input, { baseDir = process.cwd(), e
                 throw error;
             }
         } });
+        return bindModelContract(configured, routing);
     });
     define('validator', 'live', async () => {
         const { validateLiveDecisionNotification } = await import('../integrations/live.mjs');
@@ -196,7 +206,9 @@ export async function createConfiguredRunner(input, { baseDir = process.cwd(), e
                 if (typeof instance.close === 'function') source.close = options => resources.close(instance, options);
                 return Object.freeze(source);
             }
-            const revision = await fingerprint({ extension: extension.revision, descriptor });
+            const selection = kind === 'evaluator' && modelContracts.get(instance);
+            const revision = await fingerprint({ extension: extension.revision, descriptor,
+                ...(selection ? { modelContract: selection } : {}) });
             const methods = {};
             for (const method of ['execute', 'validate', 'validateSaved', 'apply', 'transform', 'send', 'close'])
                 if (typeof instance[method] === 'function') methods[method] = method === 'close' ? () => resources.close(instance) : instance[method].bind(instance);
@@ -261,7 +273,7 @@ export async function createConfiguredRunner(input, { baseDir = process.cwd(), e
 
 export function inspectConfiguration(input) {
     const config = validateConfig(input);
-    return { schemaVersion: 3, namespace: config.namespace ?? 'default', flows: config.flows,
+    return { schemaVersion: SCHEMA_VERSION, namespace: config.namespace ?? 'default', flows: config.flows,
         incoming: Object.fromEntries(Object.entries(config.incoming).map(([name, value]) => [name, { type: value.type, flow: value.options?.flow }])),
         credentials: 'Environment references remain unresolved.' };
 }

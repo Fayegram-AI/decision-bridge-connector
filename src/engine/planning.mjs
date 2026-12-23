@@ -1,4 +1,4 @@
-import { abortError, assert, bounded, freeze, id, publicError, snapshot } from '../util.mjs';
+import { abortError, assert, bounded, freeze, id, identifier, isRecord, publicError, snapshot } from '../util.mjs';
 import { applyPolicy } from '../policy.mjs';
 import { project } from '../mapping.mjs';
 import { transform } from './transform.mjs';
@@ -20,7 +20,7 @@ export function selectPayload(kind, task, decision) {
     return { taskId: task.id, evaluationId: task.evaluationId, policies: task.policies, errors: task.errors, result: task.result ?? null };
 }
 
-export async function planOutputs(task, options, { failureOnly = false, signal, maxBytes = 1048576 } = {}) {
+export async function planOutputs(task, options, { failureOnly = false, currentJobs, signal, maxBytes = 1048576 } = {}) {
     if (signal?.aborted) throw abortError('planning');
     const policies = failureOnly ? task.policies : Object.create(null);
     if (!failureOnly && task.result !== undefined) for (const [name, policy] of Object.entries(task.plan.policies)) {
@@ -29,12 +29,17 @@ export async function planOutputs(task, options, { failureOnly = false, signal, 
             if (policy.type === 'module') assert(module?.revision === policy.revision && typeof module.execute === 'function',
                 'The configured policy revision is unavailable.', 'REVISION_UNAVAILABLE');
             const value = policy.type === 'module'
-                ? await bounded(child => module.execute(freeze(snapshot(task.result)), policy.options ?? {}, { signal: child }), { signal, timeoutMs: task.plan.timeoutMs })
+                ? await bounded(child => module.execute(freeze(snapshot(task.result)), policy.options === undefined ? {} : policy.options,
+                    { signal: child }), { signal, timeoutMs: task.plan.timeoutMs })
                 : applyPolicy(task.result, policy, { operation: task.plan.operation,
                     ...(task.input.correlationId ? { correlation: task.input.correlationId } : {}),
                     ...(task.input.questionRevision ? { questionRevision: task.input.questionRevision } : {}) });
-            assert(['accepted', 'review', 'abstained'].includes(value.status), 'Invalid policy decision.');
-            policies[name] = { status: 'succeeded', decision: snapshot({ ...snapshot(value), id: id('decision'),
+            const decision = snapshot(value);
+            assert(isRecord(decision) && ['accepted', 'review', 'abstained'].includes(decision.status) &&
+                Array.isArray(decision.reasons) && (decision.status === 'accepted' || !Object.hasOwn(decision, 'outcome')),
+            'Invalid policy decision.');
+            identifier(decision.policyRevision, 'Policy revision');
+            policies[name] = { status: 'succeeded', decision: snapshot({ ...decision, id: id('decision'),
                 evaluationId: task.evaluationId, policyId: name, policyRevision: policy.revision }, { maxBytes }) };
         } catch (error) {
             if (signal?.aborted) throw error;
@@ -46,9 +51,13 @@ export async function planOutputs(task, options, { failureOnly = false, signal, 
     task = { ...task, policies, errors: [...task.errors, ...policyErrors] };
     const stale = staleDisposition(task);
     const jobs = [];
+    // Decide eligibility before running application transforms or adding diagnostics.
+    const available = new Set(currentJobs.filter(job => job.kind === 'delivery' &&
+        (job.state === 'blocked' || failureOnly && job.state === 'skipped')).map(job => job.id));
     for (const connection of task.plan.connections) {
         if (failureOnly && connection.when !== 'failure') continue;
         const job = { id: `${task.id}:delivery:${connection.id}`, state: 'skipped' };
+        if (!available.has(job.id)) continue;
         const decision = registeredEntry(policies, connection.policy)?.decision;
         if (!task.policyOnly && eligible(connection.when, task, decision)) {
             if (stale && connection.when !== 'failure') job.state = stale;
@@ -81,5 +90,5 @@ export async function planOutputs(task, options, { failureOnly = false, signal, 
         }
         jobs.push(job);
     }
-    return { task: { policies, errors: task.errors, plannedAt: Date.now() }, jobs };
+    return { task: { policies, errors: task.errors, ...(!failureOnly && { plannedAt: Date.now() }) }, jobs };
 }

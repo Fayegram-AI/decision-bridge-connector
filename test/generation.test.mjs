@@ -62,7 +62,7 @@ test('aggregation retains its owning generation and only that generation can flu
 });
 
 test('configured memory storage enforces top-level resource limits', async () => {
-    const runner = await createConfiguredRunner({ schemaVersion: 3, limits: { maxPending: 1 },
+    const runner = await createConfiguredRunner({ schemaVersion: 4, limits: { maxPending: 1 },
         validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
     try {
@@ -73,7 +73,7 @@ test('configured memory storage enforces top-level resource limits', async () =>
 
 test('service startup and reload honor configured host roles with explicit options taking precedence', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-host-config-'));
-    const config = role => ({ schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role, pollMs: 5 },
+    const config = role => ({ schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role, pollMs: 5 },
         validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } });
     const service = await createService(config('ingress'), { baseDir: directory });
@@ -92,7 +92,7 @@ test('service startup and reload honor configured host roles with explicit optio
 
 test('service rejects invalid generation limits before acquiring storage or hosts', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-generation-limits-'));
-    const config = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'ingress' },
+    const config = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'ingress' },
         validators: { v: { type: 'schema', options: { schema: {} } } }, flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     try {
         for (const maxGenerations of [0, -1, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 1, '2', null, false])
@@ -106,7 +106,7 @@ test('service rejects invalid generation limits before acquiring storage or host
 
 test('finite service generation limits retain pending work and allow reload after reaping', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-generation-cap-'));
-    const config = revision => ({ schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'worker' },
+    const config = revision => ({ schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'worker' },
         validators: { v: { type: 'schema', options: { schema: {} } } }, flows: { a: { revision, inputs: ['result'], validator: 'v' } } });
     const service = await createService(config('1'), { baseDir: directory, maxGenerations: 2 });
     try {

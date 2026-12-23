@@ -1,3 +1,4 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
@@ -76,7 +77,7 @@ test('MCP byte settings fail startup and both HTTP body paths enforce the limit'
 
 test('MCP initialization resource errors remain sanitized HTTP 500 responses', async () => {
     let failing = false;
-    const runner = { get ready() { if (failing) throw new ConnectorError('RESOURCE_LIMIT', 'private startup failure'); return Promise.resolve({ a: {} }); }, get() {} };
+    const runner = { ...runnerSchema, get ready() { if (failing) throw new ConnectorError('RESOURCE_LIMIT', 'private startup failure'); return Promise.resolve({ a: {} }); }, get() {} };
     const handler = await createMcpHttpHandler({ runner, flows: ['a'] }); failing = true;
     const server = createServer((request, response) => handler(request, response));
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
@@ -89,7 +90,7 @@ test('MCP initialization resource errors remain sanitized HTTP 500 responses', a
 test('MCP HTTP returns size and deadline errors during an open upload and cancels on host shutdown', async t => {
     const host = new AbortController();
     let dispatches = 0;
-    const runner = { ready: Promise.resolve({ a: {} }), get() {}, inspect() { dispatches++; return {}; } };
+    const runner = { ...runnerSchema, ready: Promise.resolve({ a: {} }), get() {}, inspect() { dispatches++; return {}; } };
     const server = createServer(await createMcpHttpHandler({ runner, flows: ['a'], maxBytes: 64, signal: host.signal }));
     server.listen(0, '127.0.0.1'); await once(server, 'listening');
     const timeout = AbortSignal.timeout.bind(AbortSignal);
@@ -121,7 +122,7 @@ test('MCP HTTP returns size and deadline errors during an open upload and cancel
 test('MCP raw numbers reject overflow while retaining the actual wire-byte budget', async () => {
     for (const literal of ['1e400', '-1e400', '1e20']) {
         let dispatches = 0;
-        const runner = { ready: Promise.resolve({ a: {} }), get() {}, inspect() { dispatches++; return {}; } };
+        const runner = { ...runnerSchema, ready: Promise.resolve({ a: {} }), get() {}, inspect() { dispatches++; return {}; } };
         const frame = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"connectors_inspect","arguments":{"value":${literal}}}}`;
         const handler = await createMcpHttpHandler({ runner, flows: ['a'], maxBytes: Buffer.byteLength(frame) });
         const server = createServer((request, response) => handler(request, response, request.url === '/parsed' ? JSON.parse(frame) : undefined));

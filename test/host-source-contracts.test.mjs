@@ -60,7 +60,7 @@ test('configured incoming names and aggregation bindings reject before extension
     try {
         const original = '{"id":"one","case":"case"}'; await writeFile(join(directory, 'valid.json'), original);
         const { id: _id, ...configuredRule } = rule;
-        const config = { schemaVersion: 3, flows, evaluators: { e: { type: 'probe' } }, aggregations: { pair: configuredRule } };
+        const config = { schemaVersion: 4, flows, evaluators: { e: { type: 'probe' } }, aggregations: { pair: configuredRule } };
         for (const [name, aggregation] of [['x'.repeat(257), binding], ['', binding], ['bad\nname', binding],
             ['one', { ...binding, member: 'typo' }], ['one', { ...binding, rule: 'missing' }],
             ['one', { ...binding, correlationPath: 'a..b' }], ['one', { ...binding, eventIdPath: '/bad~2escape' }],

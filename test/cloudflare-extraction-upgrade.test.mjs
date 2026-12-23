@@ -8,10 +8,14 @@ import { consumeSource, createCallbackConnector, createRunner, extractionEvaluat
 import { createConfiguredRunner, createSpoolSource } from '@fayegram-ai/decision-bridge-connectors/node';
 import { createSQLiteStore } from '@fayegram-ai/decision-bridge-connectors/sqlite';
 
-// Public imports let the installed-package smoke run these same cases in a fresh consumer.
-// Both pending records and the completed export came from the Connector running Core 0.1.8.
-const { config, records: [valid, invalid] } = JSON.parse(await readFile(new URL('./fixtures/clairic-core-0.1.8-queue.json', import.meta.url)));
-const archive = await readFile(new URL('./fixtures/clairic-core-0.1.8.ndjson', import.meta.url));
+const config = {
+    schemaVersion: 4,
+    evaluators: { cf: { type: 'extraction', options: { provider: { type: 'cloudflare-extraction' } } } },
+    flows: { extract: { revision: '1', operation: 'extraction', inputs: ['request', 'result'], evaluator: 'cf' } },
+};
+const fields = { name: { type: 'text' } };
+const validRequest = { model: '@cf/cloudflare/clairic', state: 'Ada', fields };
+const invalidRequest = { ...validRequest, fields: { ['x'.repeat(65)]: { type: 'text' } } };
 const env = { CLOUDFLARE_API_TOKEN: 'fixture', CLOUDFLARE_ACCOUNT_ID: 'fixture' };
 const flow = { revision: '1', operation: 'extraction', inputs: ['request'], evaluator: 'cf' };
 const pdf = { content_type: 'application/pdf', base64: 'JVBERi0xLjQKJSVFT0Y=' };
@@ -23,7 +27,7 @@ function direct(fetchImpl) {
     return extractionEvaluator(new CloudflareExtractionProvider({ accountId: 'fixture', apiKey: 'fixture', fetchImpl }));
 }
 
-test('spool intake quarantines a PDF exceeding the local Core request budget before admission', async t => {
+test('spool intake quarantines a PDF exceeding the Cloudflare evaluator request limit before admission', async t => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-extraction-budget-'));
     const calls = t.mock.method(globalThis, 'fetch', assert.fail);
     const settings = structuredClone(config);
@@ -34,7 +38,7 @@ test('spool intake quarantines a PDF exceeding the local Core request budget bef
     try {
         runner = await createConfiguredRunner(settings, { baseDir: directory, env });
         const source = createSpoolSource({ directory, flow: 'extract', inputMode: 'request' });
-        const input = JSON.stringify({ documents: [pdf], fields: valid.task.request.fields });
+        const input = JSON.stringify({ documents: [pdf], fields });
         await writeFile(join(directory, 'input.json'), input);
         let failure;
         const summary = await consumeSource(runner, source, { concurrency: 1, acknowledge: 'admitted',
@@ -52,52 +56,64 @@ test('spool intake quarantines a PDF exceeding the local Core request budget bef
     } finally { await runner?.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-test('a configured worker settles old invalid work before dispatch and executes old valid work exactly once', async t => {
+test('a configured worker validates queued requests and executes matching work once', async t => {
     const calls = t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true, result: native('clairic') }));
     const runner = await createConfiguredRunner(config, { env });
     try {
-        for (const { task, jobs } of [invalid, valid]) {
-            assert.equal((await runner.ready).extract.runtimeRevision, task.plan.runtimeRevision);
-            await runner.store.admit(task, jobs, null);
-        }
-        const failed = await runner.execute(invalid.task.id);
-        assert.equal(failed.status, 'failed');
-        assert.equal(failed.evaluation.status, 'failed');
-        assert.equal((await runner.store.get(failed.taskId, runner.namespace)).task.errors[0].code, 'VALIDATION_ERROR');
+        await assert.rejects(runner.submit({ flow: 'extract', kind: 'request', request: invalidRequest }), { code: 'VALIDATION_ERROR' });
+        const { taskId } = await runner.submit({ flow: 'extract', kind: 'request', request: validRequest });
         assert.equal(calls.mock.callCount(), 0);
-        await assert.rejects(runner.submit({ flow: 'extract', kind: 'request', request: invalid.task.request }), { code: 'VALIDATION_ERROR' });
-
-        const completed = await runner.execute(valid.task.id);
-        assert.equal(completed.status, 'completed');
-        const { task } = await runner.store.get(completed.taskId, runner.namespace);
-        assert.deepEqual(task.request, valid.task.request);
+        assert.equal((await runner.execute(taskId)).status, 'completed');
+        const { task } = await runner.store.get(taskId, runner.namespace);
+        assert.deepEqual(task.request, validRequest);
         assert.equal(task.result.meta.requestedModel, '@cf/cloudflare/clairic');
         assert.equal(task.result.meta.resolvedModel, 'clairic');
-        assert.equal((await runner.execute(valid.task.id)).status, 'completed');
+        assert.equal((await runner.execute(taskId)).status, 'completed');
         assert.equal(calls.mock.callCount(), 1);
     } finally { await runner.close(); }
 });
 
-test('a Core 0.1.8 extraction archive replays offline with a lower dispatch budget', async t => {
-    const calls = t.mock.method(globalThis, 'fetch', () => { throw new Error('Unexpected inference during replay'); });
+test('an extraction export can be replayed offline with a lower dispatch budget', async t => {
+    const calls = t.mock.method(globalThis, 'fetch', assert.fail);
+    const source = createRunner({
+        evaluators: { cf: direct(async () => Response.json({ success: true, result: native('clairic') })) },
+        flows: { extract: flow },
+    });
     const settings = structuredClone(config);
     settings.evaluators.cf.options.provider.maxRequestBytes = 64;
+    settings.evaluators.flash = structuredClone(settings.evaluators.cf);
+    settings.evaluators.flash.options.provider.model = 'clairic-flash';
+    settings.flows.flash = { ...settings.flows.extract, evaluator: 'flash' };
     const runner = await createConfiguredRunner(settings, { env });
     try {
-        await assert.rejects(runner.preview({ flow: 'extract', kind: 'request', request: valid.task.request }), { code: 'REQUEST_TOO_LARGE' });
-        const imported = await runner.importTask([archive], { flow: 'extract' });
+        const input = { flow: 'extract', kind: 'request', request: validRequest };
+        const { taskId } = await source.run(input);
+        await assert.rejects(runner.preview(input), { code: 'REQUEST_TOO_LARGE' });
+        await assert.rejects(runner.importTask(source.exportTask(taskId), { flow: 'flash' }), { code: 'INVALID_SAVED_OUTPUT' });
+        const imported = await runner.importTask(source.exportTask(taskId), { flow: 'extract' });
         const completed = await runner.execute(imported.taskId);
         const replay = await runner.reprocess(imported.taskId);
         for (const report of [completed, await runner.execute(replay.taskId)]) {
             assert.equal(report.status, 'completed');
-            assert.equal(report.schemaVersion, 3);
+            assert.equal(report.schemaVersion, 4);
             const { task } = await runner.store.get(report.taskId, runner.namespace);
             assert.equal(task.result.meta.requestedModel, '@cf/cloudflare/clairic');
             assert.equal(task.result.meta.resolvedModel, 'clairic');
             assert.equal(task.result.extraction.answers.name.value, 'Ada');
         }
         assert.equal(calls.mock.callCount(), 0);
-    } finally { await runner.close(); }
+    } finally { await runner.close(); await source.close(); }
+});
+
+test('saved Clairic forecasts require the original horizon', async () => {
+    const request = { state: 'Forecast', fields: { future: { type: 'forecast', min: 0, max: 10, horizon: 2, interval: 'day' } } };
+    const result = { ...native('clairic'), answers: { future: { type: 'forecast', value: [1, 2] } } };
+    const evaluator = direct(async () => Response.json({ success: true, result }));
+    const saved = await evaluator.execute(request, {});
+    assert.deepEqual(evaluator.validateSaved(saved, request), saved);
+    const incomplete = structuredClone(request);
+    delete incomplete.fields.future.horizon;
+    assert.throws(() => evaluator.validateSaved(saved, incomplete), { code: 'INVALID_SAVED_OUTPUT' });
 });
 
 test('structured Clairic results survive delivery and policy-only replay', async () => {
@@ -163,17 +179,17 @@ test('embedded direct preflight plans failure output and preserves uncertainty a
             : Response.json({ success: false, errors: [{ code: 3006 }] }, { status: 413 });
     }) } });
     try {
-        const { taskId } = await producer.submit({ flow: 'extract', kind: 'request', request: invalid.task.request });
+        const { taskId } = await producer.submit({ flow: 'extract', kind: 'request', request: invalidRequest });
         const failed = await worker.execute(taskId);
         assert.equal(failed.status, 'failed'); assert.equal(failed.deliveryCounts.acknowledged, 1);
         assert.equal(notices.length, 1); assert.equal(notices[0].errors[0].code, 'VALIDATION_ERROR');
         assert.equal(markers, 0); assert.equal(calls, 0);
 
-        const ambiguous = await worker.run({ flow: 'extract', kind: 'request', request: valid.task.request });
+        const ambiguous = await worker.run({ flow: 'extract', kind: 'request', request: validRequest });
         assert.equal(ambiguous.status, 'unknown');
         assert.equal(markers, 1); assert.equal(calls, 1);
 
-        const upstream = await worker.run({ flow: 'extract', kind: 'request', request: valid.task.request });
+        const upstream = await worker.run({ flow: 'extract', kind: 'request', request: validRequest });
         assert.equal(upstream.status, 'unknown');
         const [failure] = (await store.get(upstream.taskId, worker.namespace)).task.errors;
         assert.equal(failure.code, 'REQUEST_TOO_LARGE'); assert.equal(failure.inputInvalid, undefined);
@@ -208,7 +224,7 @@ for (const action of ['cancel', 'expire']) {
             calls++; return Response.json({ success: true, result: native('clairic') });
         }) } });
         try {
-            const { taskId } = await worker.submit({ flow: 'extract', kind: 'request', request: valid.task.request });
+            const { taskId } = await worker.submit({ flow: 'extract', kind: 'request', request: validRequest });
             await worker.tick({ taskId });
             assert.equal(await fenced.promise, 'STALE_LEASE');
             assert.equal(calls, 0);
@@ -227,13 +243,16 @@ test('a direct Workers AI binding preserves the inline PDF, Flash selector and n
     const documents = [pdf];
     const calls = [];
     const defaultProfile = direct(assert.fail);
+    const bound = extractionEvaluator(new CloudflareExtractionProvider({ model: 'clairic',
+        apiKey: 'fixture', accountId: 'fixture', maxRequestBytes: 64, fetchImpl: assert.fail }));
     const provider = new CloudflareExtractionProvider({ transport: 'binding', model: 'clairic-flash', ai: { async run(model, body) {
         calls.push({ model, body }); return Response.json(native('clairic-flash'));
     } } });
-    const runner = createRunner({ flows: { extract: { ...flow, inputs: ['request', 'result'] } }, evaluators: { cf: extractionEvaluator(provider) } });
+    const evaluator = extractionEvaluator(provider);
+    const runner = createRunner({ flows: { extract: { ...flow, inputs: ['request', 'result'] } }, evaluators: { cf: evaluator } });
     try {
         for (const model of [undefined, '@cf/cloudflare/clairic-flash']) {
-            const request = { fields: valid.task.request.fields, documents, ...(model ? { model } : {}) };
+            const request = { fields, documents, ...(model ? { model } : {}) };
             const report = await runner.run({ flow: 'extract', kind: 'request', request });
             assert.equal(report.status, 'completed');
             const { task } = await runner.store.get(report.taskId, runner.namespace);
@@ -245,6 +264,17 @@ test('a direct Workers AI binding preserves the inline PDF, Flash selector and n
             assert.deepEqual(calls.at(-1).body.documents, documents);
             if (model === undefined) {
                 assert.throws(() => defaultProfile.validateSaved(task.result, request), { code: 'INVALID_SAVED_OUTPUT' });
+                const altered = structuredClone(task.result);
+                altered.meta.modelOrigin = 'default';
+                assert.throws(() => evaluator.validateSaved(altered, request), { code: 'INVALID_SAVED_OUTPUT' });
+            } else {
+                assert.deepEqual(defaultProfile.validateSaved(task.result, request), task.result);
+                assert.throws(() => bound.validateSaved(task.result, request), { code: 'INVALID_SAVED_OUTPUT' });
+            }
+            for (const key of ['modelOrigin', 'modelSource', 'reportedModel', 'resolvedModel']) {
+                const changed = structuredClone(task.result);
+                delete changed.meta[key];
+                assert.throws(() => evaluator.validateSaved(changed, request), { code: 'INVALID_SAVED_OUTPUT' });
             }
             const replay = await runner.reprocess(report.taskId);
             assert.equal((await runner.execute(replay.taskId)).status, 'completed');
@@ -253,14 +283,33 @@ test('a direct Workers AI binding preserves the inline PDF, Flash selector and n
     } finally { await runner.close(); }
 });
 
+test('Clairic admits up to 32 combined attachments and preserves rotation through direct execution', async t => {
+    const image = { content_type: 'image/webp', rotation: 90,
+        base64: 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA' };
+    const request = { images: [image], documents: Array(31).fill(pdf), fields };
+    const calls = t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true, result: native('clairic') }));
+    const runner = await createConfiguredRunner(config, { env });
+    try {
+        const input = { flow: 'extract', kind: 'request', request };
+        const first = await runner.run(input);
+        assert.equal(first.status, 'completed');
+        const body = JSON.parse(calls.mock.calls[0].arguments[1].body);
+        assert.deepEqual(body.images, [image]);
+        assert.equal(body.documents.length, 31);
+        await assert.rejects(runner.submit({ ...input, request: { ...request, images: [image, image] } }),
+            { code: 'VALIDATION_ERROR' });
+        assert.equal(calls.mock.callCount(), 1);
+    } finally { await runner.close(); }
+});
+
 test('configured routing selects its Flash route for an inline PDF data URL', async t => {
     const documents = ['data:application/pdf;base64,' + pdf.base64];
     const calls = t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true, result: native('clairic-flash') }));
-    const runner = await createConfiguredRunner({ schemaVersion: 3, flows: { extract: flow },
+    const runner = await createConfiguredRunner({ schemaVersion: 4, flows: { extract: flow },
         evaluators: { cf: { type: 'routing', options: { operation: 'extraction', routing: { defaultRoute: 'primary',
-            routes: { primary: { config: { type: 'cloudflare-extraction', model: 'clairic-flash' } } } } } } } }, { env });
+            routes: { primary: { model: 'clairic-flash', config: { type: 'cloudflare-extraction' } } } } } } } }, { env });
     try {
-        const report = await runner.run({ flow: 'extract', kind: 'request', request: { documents, fields: valid.task.request.fields } });
+        const report = await runner.run({ flow: 'extract', kind: 'request', request: { documents, fields } });
         assert.equal(report.status, 'completed');
         const { task } = await runner.store.get(report.taskId, runner.namespace);
         assert.equal(task.result.meta.routing.selectedRoute, 'primary');
@@ -286,7 +335,7 @@ test('preflight cannot classify work for a proxy or a provider decorated after r
         for (const evaluator of [proxy, decorated]) {
             const worker = createRunner({ ...options, evaluators: { cf: evaluator } });
             try {
-                const { taskId } = await producer.submit({ flow: 'extract', kind: 'request', request: invalid.task.request });
+                const { taskId } = await producer.submit({ flow: 'extract', kind: 'request', request: invalidRequest });
                 assert.equal((await worker.execute(taskId)).status, 'unknown');
             } finally { await worker.close(); }
         }
@@ -304,7 +353,7 @@ test('custom and routed extraction adapters retain their own admission and dispa
     for (const evaluator of [extractionEvaluator(new Custom({ accountId: 'fixture', apiKey: 'fixture' })), routedExtractionEvaluator(router)]) {
         const runner = createRunner({ flows: { extract: flow }, evaluators: { cf: evaluator } });
         try {
-            const report = await runner.run({ flow: 'extract', kind: 'request', request: invalid.task.request });
+            const report = await runner.run({ flow: 'extract', kind: 'request', request: invalidRequest });
             assert.equal(report.status, 'unknown');
         } finally { await runner.close(); }
     }

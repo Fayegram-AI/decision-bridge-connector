@@ -5,9 +5,9 @@ import Ajv from 'ajv';
 import { createCallbackConnector } from '../src/index.mjs';
 import { createRunner } from '../src/engine/runner.mjs';
 
-test('published incoming schema bounds source identities and aggregation selectors', async () => {
+test('the configuration schema bounds source identities and aggregation selectors', async () => {
     const validate = new Ajv({ strict: true }).compile(JSON.parse(await readFile(new URL('../schemas/config.schema.json', import.meta.url))));
-    const configuration = (name, aggregation) => ({ schemaVersion: 3, flows: { a: { revision: '1' } },
+    const configuration = (name, aggregation) => ({ schemaVersion: 4, flows: { a: { revision: '1' } },
         incoming: { [name]: { type: 'spool', aggregation } } });
     const binding = { rule: 'pair', member: 'one', correlationPath: '$.case', eventIdPath: '/id' };
     assert(validate(configuration('one', binding)), JSON.stringify(validate.errors));
@@ -17,9 +17,9 @@ test('published incoming schema bounds source identities and aggregation selecto
         assert.equal(validate(configuration('one', bindingValue)), false);
 });
 
-test('published identity and placement schemas match strict runtime fields', async () => {
+test('identity and placement constraints match runtime validation', async () => {
     const validate = new Ajv({ strict: true }).compile(JSON.parse(await readFile(new URL('../schemas/config.schema.json', import.meta.url))));
-    const base = { schemaVersion: 3, flows: { a: { revision: '1' } } };
+    const base = { schemaVersion: 4, flows: { a: { revision: '1' } } };
     for (const value of ['', null, 1, 'bad\nname', 'x'.repeat(257)]) {
         for (const key of ['namespace', 'workerId']) assert.equal(validate({ ...base, [key]: value }), false);
         assert.equal(validate({ ...base, placements: [value] }), false);
@@ -32,9 +32,9 @@ test('published identity and placement schemas match strict runtime fields', asy
     assert.equal(validate({ ...base, placements: ['local', 'local'] }), false);
 });
 
-test('published retry and dependency schemas reject malformed settings without removing valid defaults', async () => {
+test('retry and dependency schemas reject malformed settings and accept valid defaults', async () => {
     const validate = new Ajv({ strict: true }).compile(JSON.parse(await readFile(new URL('../schemas/config.schema.json', import.meta.url))));
-    const configuration = settings => ({ schemaVersion: 3, flows: { a: { revision: '1', connections: [
+    const configuration = settings => ({ schemaVersion: 4, flows: { a: { revision: '1', connections: [
         { id: 'out', connector: 'sink', when: 'always', payload: 'raw-result', ...settings },
     ] } } });
     for (const settings of [{}, { retry: {} }, { retry: { maxAttempts: 1, delayMs: 1, maxDelayMs: 9007199254740991, ambiguous: 'hold' } },
@@ -45,11 +45,11 @@ test('published retry and dependency schemas reject malformed settings without r
         assert.equal(validate(configuration(settings)), false, JSON.stringify(settings));
 });
 
-test('published schemas validate complete example configurations and actual reports', async () => {
+test('the package schemas validate example configurations and execution reports', async () => {
     const ajv = new Ajv({ strict: true, allErrors: true });
     const config = ajv.compile(JSON.parse(await readFile(new URL('../schemas/config.schema.json', import.meta.url))));
     const connection = { id: 'next', connector: 'sink', when: 'always', payload: 'raw-result', nextFlow: 'child' };
-    const chaining = { schemaVersion: 3, flows: { parent: { revision: '1', connections: [connection] } } };
+    const chaining = { schemaVersion: 4, flows: { parent: { revision: '1', connections: [connection] } } };
     assert.equal(config(chaining), false);
     connection.chainRetry = { maxAttempts: 1, delayMs: 10, maxDelayMs: 100 };
     assert(config(chaining), JSON.stringify(config.errors));

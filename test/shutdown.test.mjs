@@ -88,7 +88,7 @@ test('runner shutdown drains caller reply and source acknowledgement persistence
 test('forced shutdown interrupts policy planning and leaves saved evidence recoverable', { timeout: 10000 }, async () => {
     const store = createMemoryStore({ leaseMs: 200 }); const entered = gate(); const release = gate();
     const options = { store, validators: { v: validator }, policies: { p: { revision: '1', async execute() {
-        entered.resolve(); await release.promise; return { status: 'accepted' };
+            entered.resolve(); await release.promise; return { status: 'accepted', reasons: [], policyRevision: '1' };
     } } }, flows: { a: { ...flow, policies: { p: { type: 'module', name: 'p' } } } } };
     const runner = createRunner(options); let closing;
     try {
@@ -158,7 +158,7 @@ export default { apiVersion: 1, revision: '1', schema: { type: 'object' }, creat
     return { async start() { state.entered.resolve(); await state.release.promise; opened = true; state.active++; },
         async close() { if (opened) { state.active--; opened = false; } } };
 } };`);
-    const config = { schemaVersion: 3, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'ingress' },
+    const config = { schemaVersion: 4, store: { type: 'sqlite', options: { path: 'state.sqlite' } }, host: { role: 'ingress' },
         validators: { v: { type: 'schema', options: { schema: {} } } }, flows: { a: flow } };
     const service = await createService(config, { baseDir: directory }); let reload; let closing;
     try {

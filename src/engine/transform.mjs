@@ -1,4 +1,5 @@
-import { assert, freeze, getPath, isRecord, keysOnly, snapshot } from '../util.mjs';
+import { assert, freeze, getPath, identifier, isRecord, keysOnly, snapshot } from '../util.mjs';
+import { registeredEntry } from './registry.mjs';
 import { project, validatePath, validateProjection } from '../mapping.mjs';
 
 /** Text templates escape interpolated data; they never execute expressions. */
@@ -27,7 +28,7 @@ export function validateTransform(steps = []) {
                 keysOnly(step, ['type', 'to']);
                 assert(['string', 'number', 'boolean'].includes(step.to), 'Invalid coercion.');
                 break;
-            case 'module': keysOnly(step, ['type', 'name', 'options']); assert(typeof step.name === 'string', 'Transform name required.'); break;
+            case 'module': keysOnly(step, ['type', 'name', 'options']); identifier(step.name, 'Transform name'); break;
             default: assert(false, 'Unknown transformation.');
         }
     }
@@ -36,7 +37,16 @@ export function validateTransform(steps = []) {
 
 export async function transform(value, steps = [], modules = {}, { maxBytes = 1048576 } = {}) {
     let result = snapshot(value, { maxBytes });
-    for (const step of validateTransform(steps)) {
+    const plan = validateTransform(steps);
+    // Resolve the entire pipeline before invoking a module or awaiting its result.
+    const selected = new Map();
+    for (const step of plan) if (step.type === 'module' && !selected.has(step.name)) {
+        const module = registeredEntry(modules, step.name);
+        assert(typeof module?.execute === 'function', `Missing transform: ${step.name}`);
+        identifier(module.revision, 'Transform revision');
+        selected.set(step.name, module.execute.bind(module));
+    }
+    for (const step of plan) {
         if (step.type === 'project') result = project(result, step.value);
         if (step.type === 'json') result = JSON.stringify(result);
         if (step.type === 'text') result = step.template.replace(/\{\{([^{}]+)\}\}/g, (_match, path) => {
@@ -58,8 +68,7 @@ export async function transform(value, steps = [], modules = {}, { maxBytes = 10
             }
         }
         if (step.type === 'module') {
-            assert(typeof modules[step.name]?.execute === 'function', `Missing transform: ${step.name}`);
-            result = await modules[step.name].execute(freeze(snapshot(result)), step.options ?? {});
+            result = await selected.get(step.name)(freeze(snapshot(result)), step.options === undefined ? {} : step.options);
         }
         result = snapshot(result, { maxBytes });
     }

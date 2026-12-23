@@ -94,12 +94,13 @@ const fixture = new vm.SourceTextModule(`
   const geminiRunner = createRunner({ evaluators: { g: decisionEvaluator(createBridge({ provider: gemini })) },
     flows: { review: { revision: '1', inputs: ['request'], evaluator: 'g' } } });
   const mediaReport = await geminiRunner.run({ flow: 'review', kind: 'request', request: {
-    input: [{ type: 'document', url: 'https://example.invalid/file.pdf' },
+    input: [{ type: 'document', url: 'https://example.invalid/file.pdf', resolution: 'medium', pageOptions: { startPage: 2 } },
       { type: 'image', url: 'https://example.invalid/image.jpg', mimeType: 'image/jpeg', resolution: 'high' }],
     questions: { ready: { type: 'noul', instructions: 'Ready?' } },
   } });
   const media = (await geminiRunner.store.get(mediaReport.taskId, geminiRunner.namespace)).task.result;
-  if (media.meta.schemaVersion !== 8 || media.answers.ready.noul !== 0.8) throw new Error('Portable Gemini media failed.');
+  if (media.meta.schemaVersion !== 9 || media.meta.modelOrigin !== 'default' ||
+      media.meta.resolvedModel !== 'gemini-decision-2' || media.answers.ready.noul !== 0.8) throw new Error('Portable Gemini media failed.');
   await geminiRunner.close();
   export const outcome = { execution: first.status, decision: decision.status, evaluations: evaluated, deliveries: sent.length, geminiSchema: media.meta.schemaVersion };
 `, { context, identifier: 'portable-fixture.mjs' });

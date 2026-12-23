@@ -1,5 +1,7 @@
+import { assertExecutionTask } from '../contracts.mjs';
 import { assert, id, isRecord, snapshot, stableStringify } from '../util.mjs';
 import { dataReference, referenceNode } from './data-ref.mjs';
+import { diagnosticIndex } from './diagnostics.mjs';
 
 export const CHUNK_BYTES = 65536;
 export const METADATA_BYTES = 65536;
@@ -150,10 +152,29 @@ export function createValueStorage(repository, limits) {
         }
         return dataReference({ ...projection, $data: { id: blob.id, bytes: blob.bytes, sha256, kind } });
     }
+    // Live rows and snapshot copies carry the same task metadata.
+    function checkRow(table, row) {
+        if (table !== 'tasks' && table !== 'records') return;
+        if (!row || (table === 'records' && row.kind !== 'task')) return;
+        const task = table === 'tasks' ? row : row.record;
+        assertExecutionTask(task);
+        if (task.errors !== undefined) diagnosticIndex(task.errors);
+    }
     function transaction(callback) {
         return repository.transaction(raw => {
             const tx = { ...raw,
+                async get(table, ...args) {
+                    const row = await raw.get(table, ...args);
+                    checkRow(table, row);
+                    return row;
+                },
+                async find(table, ...args) {
+                    const rows = await raw.find(table, ...args);
+                    if (table === 'tasks' || table === 'records') for (const row of rows) checkRow(table, row);
+                    return rows;
+                },
                 async put(table, row) {
+                    checkRow(table, row);
                     if (['tasks', 'jobs', 'aggregates', 'records'].includes(table)) {
                         await unlink(raw, `${table}:${row.id}`);
                         await link(raw, row.namespace, `${table}:${row.id}`, row);
@@ -161,6 +182,7 @@ export function createValueStorage(repository, limits) {
                     await raw.put(table, row);
                 },
                 async insert(table, row) {
+                    checkRow(table, row);
                     if (['tasks', 'jobs', 'aggregates', 'records'].includes(table)) await link(raw, row.namespace, `${table}:${row.id}`, row);
                     await raw.insert(table, row);
                 },

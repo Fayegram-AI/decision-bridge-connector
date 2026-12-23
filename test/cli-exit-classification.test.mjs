@@ -12,7 +12,7 @@ import { main } from '../src/node/cli.mjs';
 test('CLI batch emits a result for every record regardless of stream chunking', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-batch-'));
     const path = join(directory, 'config.json');
-    const config = { schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
+    const config = { schemaVersion: 4, validators: { v: { type: 'schema', options: { schema: {} } } },
         flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
     try {
         await writeFile(path, JSON.stringify(config));
@@ -38,7 +38,7 @@ test('CLI import reports the primary error once when the archive path is missing
     const directory = await mkdtemp(join(tmpdir(), 'dbc-cli-import-'));
     const config = join(directory, 'config.json');
     try {
-        await writeFile(config, JSON.stringify({ schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
+        await writeFile(config, JSON.stringify({ schemaVersion: 4, validators: { v: { type: 'schema', options: { schema: {} } } },
             evaluators: { e: { type: 'decision', options: { provider: { type: 'jev', apiKey: 'fixture' } } } },
             flows: { a: { revision: '1', inputs: ['result'], validator: 'v' }, requestOnly: { revision: '1', inputs: ['request'], evaluator: 'e' } } }));
         const args = [fileURLToPath(new URL('../bin/decision-bridge-connectors.mjs', import.meta.url)),
@@ -68,7 +68,7 @@ export default {apiVersion:1,revision:'1',schema:{type:'object'},create(){
     ${mode === 'startup' ? "throw new ConnectorError('NETWORK_ERROR','Synthetic connection failure.');" : ''}
     return {...createMemoryStore(),async inspect(){throw new ConnectorError('READ_FAULT','Synthetic read failure.');}};
 }};`);
-        const configuration = { schemaVersion: 3, extensions: [{ kind: 'store', name: 'probe', module: './store.mjs' }],
+        const configuration = { schemaVersion: 4, extensions: [{ kind: 'store', name: 'probe', module: './store.mjs' }],
             store: { type: 'probe' }, validators: { v: { type: 'schema', options: { schema: mode === 'schema' ? { type: 'not-a-type' } : {} } } },
             flows: { a: { revision: '1', inputs: mode === 'configuration' ? 'invalid' : ['result'], validator: 'v' } } };
         const config = join(directory, 'config.json'); await writeFile(config, JSON.stringify(configuration));

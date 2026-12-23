@@ -29,8 +29,12 @@ for (const [name, factory] of stores) test(`${name}: operator evidence is bounde
         await assert.rejects(runner.recordCompletion(deliveryId, { status: 'completed', evidence: 'x'.repeat(1024) }), { code: 'RESOURCE_LIMIT' });
         await assert.rejects(runner.recordCompletion(deliveryId, { status: 'completed', evidence: { invalid: undefined } }), { code: 'VALIDATION_ERROR' });
         assert.deepEqual(await runner.get(original.taskId), accepted);
-        const completed = await runner.recordCompletion(deliveryId, { status: 'completed', evidence: null });
-        assert.deepEqual(completed.deliveries[0].completion, { status: 'completed', evidence: null });
+        const completion = { status: 'completed', evidence: { value: 1 } };
+        const pending = runner.recordCompletion(deliveryId, completion);
+        completion.status = 'invalid'; completion.evidence.value = 2;
+        const completed = await pending;
+        assert.deepEqual(completed.deliveries[0].completion, { status: 'completed', evidence: { value: 1 } });
+        await assert.rejects(store.mutateJob(runner.namespace, deliveryId, 'completion', completion), { code: 'CONFIGURATION_ERROR' });
         assert.equal(calls, 1);
     } finally { await runner.close(); await store.close(); }
 });
@@ -66,7 +70,7 @@ for (const [name, factory] of stores) test(`${name}: invalid recovery evidence l
     } finally { await runner.close(); await store.close(); }
 });
 
-test('a legacy requeued evaluation without outcome evidence requires fresh reconciliation', async () => {
+test('a requeued evaluation without outcome evidence requires reconciliation', async () => {
     const repository = createMemoryRepository(); const store = createExecutionStore(repository); let calls = 0;
     const runner = createRunner({ store, evaluators: { e: { revision: '1', execute() { calls++; return 'unexpected'; } } },
         flows: { a: { revision: '1', inputs: ['request'], evaluator: 'e' } } });
@@ -74,7 +78,7 @@ test('a legacy requeued evaluation without outcome evidence requires fresh recon
         const { taskId } = await runner.submit({ flow: 'a', kind: 'request', request: 1 });
         await repository.transaction(async tx => {
             const job = await tx.get('jobs', `${taskId}:evaluation`);
-            await tx.put('jobs', { ...job, stage: 'reconciled', resolution: { status: 'acknowledged', reason: 'Delivery accepted' } });
+            await tx.put('jobs', { ...job, stage: 'reconciled', resolution: { status: 'succeeded', reason: 'Confirmed' } });
         });
         const guarded = await runner.execute(taskId);
         assert.equal(guarded.status, 'unknown'); assert.equal(guarded.errors[0].code, 'INVALID_RESOLUTION');

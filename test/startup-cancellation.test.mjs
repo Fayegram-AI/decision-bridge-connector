@@ -12,7 +12,7 @@ import { createService } from '../src/node/service.mjs';
 import { SOURCE_PREFLIGHT } from '../src/node/source-recovery.mjs';
 
 const execute = promisify(execFile);
-const configuration = { schemaVersion: 3, validators: { v: { type: 'schema', options: { schema: {} } } },
+const configuration = { schemaVersion: 4, validators: { v: { type: 'schema', options: { schema: {} } } },
     flows: { a: { revision: '1', inputs: ['result'], validator: 'v' } } };
 const runnerOptions = { validators: { v: { revision: '1', validate: value => value } }, flows: configuration.flows };
 
@@ -21,7 +21,7 @@ test('configuration files enforce wire size, strict UTF-8 JSON and pre-read canc
     try {
         const file = join(directory, 'config.json'); const json = JSON.stringify(configuration);
         await writeFile(file, json.padEnd(4 * 1024 * 1024));
-        assert.equal((await loadConfig(file)).config.schemaVersion, 3);
+        assert.equal((await loadConfig(file)).config.schemaVersion, 4);
         await writeFile(file, json.padEnd(4 * 1024 * 1024 + 1));
         await assert.rejects(loadConfig(file), { code: 'INPUT_TOO_LARGE' });
         const bytes = Buffer.from(JSON.stringify({ ...configuration, namespace: 'XX' }));

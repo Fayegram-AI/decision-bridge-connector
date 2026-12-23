@@ -1,3 +1,4 @@
+import { SCHEMA_VERSION } from '../contracts.mjs';
 /** Tool arguments mirror the shared application service, with explicit authority. */
 export function toolSchema(action, flows) {
     const string = { type: 'string', minLength: 1 };
@@ -14,7 +15,7 @@ export function toolSchema(action, flows) {
     const fragment = { type: 'string', minLength: 4, maxLength: 87384,
         pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$' };
     const frame = { oneOf: [
-        { type: { const: 'header' }, seq: { const: 0 }, kind: { const: 'execution-export' }, schemaVersion: { const: 3 } },
+        { type: { const: 'header' }, seq: { const: 0 }, kind: { const: 'execution-export' }, schemaVersion: { const: SCHEMA_VERSION } },
         { type: { const: 'record' }, seq: sequence, entity: { enum: ['task', 'job'] }, recordId: { ...string, maxLength: 256 }, index: sequence, final: { type: 'boolean' }, data: fragment },
         { type: { const: 'chunk' }, seq: sequence, sha256: hash, index: sequence, data: fragment },
         { type: { const: 'end' }, seq: sequence, frameCount: sequence, checksum: hash },

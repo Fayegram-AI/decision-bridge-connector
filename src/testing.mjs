@@ -1,17 +1,53 @@
-import { assert, bounded, snapshot } from './util.mjs';
+import { assert, bounded, identifier, snapshot } from './util.mjs';
 import { createRunner } from './engine/runner.mjs';
 import { createCallbackConnector } from './operations.mjs';
+import { assertOutgoingCapabilities, assertTaskSchema } from './contracts.mjs';
+import { validateReceipt } from './engine/receipts.mjs';
 
-/** Run only against a test destination: conformance deliberately invokes send(). */
+async function requireRejection(operation, code, message) {
+    try { await operation(); } catch (error) {
+        if (error?.code === code) return;
+        throw error;
+    }
+    assert(false, message, code);
+}
+
+/** Round-trip a saved result through the public snapshot and import contracts. */
+async function checkTransfer(runner, taskId) {
+    const { store, namespace } = runner;
+    const frames = [];
+    // Release the snapshot before opening an import on a single-slot store.
+    const snapshot = await runner.openSnapshot(taskId);
+    try {
+        let after;
+        do {
+            const page = await runner.readExportFrames(snapshot.id, { after });
+            frames.push(...page.frames);
+            after = page.next;
+        } while (after);
+    } finally { await runner.closeSnapshot(snapshot.id); }
+    const lease = await runner.openImport({ flow: 'test' });
+    try {
+        await runner.describeImport(lease.id);
+        for (const frame of frames) await store.appendImport(namespace, lease.id, frame);
+        const saved = await store.importedTask(namespace, lease.id);
+        assertTaskSchema(saved);
+        assert(saved.result?.value === 1, 'Store did not preserve the exported result.');
+    } finally { await runner.closeImport(lease.id); }
+}
+
+/** Calls send() on the supplied connector. Use a disposable destination. */
 export async function checkConnector(connector, { payload = { conformance: true }, timeoutMs = 1000 } = {}) {
-    assert(connector?.revision && typeof connector.send === 'function', 'Connector requires revision and send().');
+    identifier(connector?.revision, 'Connector revision');
+    assert(typeof connector.send === 'function', 'Connector requires send().');
+    const capabilities = snapshot(connector.capabilities);
+    assertOutgoingCapabilities(capabilities);
     const result = await bounded(signal => connector.send(snapshot(payload), {
         signal, taskId: 'conformance-task', eventId: 'conformance-task', deliveryId: 'conformance-delivery',
         attemptId: 'conformance-attempt', idempotencyKey: 'conformance-delivery', encoding: 'json',
     }), { timeoutMs });
-    assert(['acknowledged', 'submitted', 'unknown'].includes(result?.status), 'Invalid connector receipt.');
-    snapshot(result);
-    return { passed: true, status: result.status, capabilities: snapshot(connector.capabilities ?? {}) };
+    const receipt = validateReceipt(result);
+    return { passed: true, status: receipt.status, capabilities };
 }
 
 /** The caller owns the temporary store, including closing and removing it. */
@@ -25,15 +61,14 @@ export async function checkStore(store) {
     try {
         for (const operation of [() => store.claim(namespace, 'evaluation', { worker: 'invalid', placements: 'local' }),
             () => store.pause(namespace, 'destination', undefined, true)]) {
-            let rejected = false;
-            try { await operation(); } catch (error) { if (error?.code !== 'CONFIGURATION_ERROR') throw error; rejected = true; }
-            assert(rejected, 'Store accepted malformed placement or pause authority.');
+            await requireRejection(operation, 'CONFIGURATION_ERROR', 'Store accepted malformed placement or pause authority.');
         }
         const input = { flow: 'test', kind: 'result', result: { value: 1 }, idempotencyKey: 'once' };
         const [a, b] = await Promise.all([first.submit(input), second.submit(input)]);
         assert(a.taskId === b.taskId, 'Store did not deduplicate concurrent admission.');
         const result = await second.execute(a.taskId);
         assert(result.status === 'completed' && (await first.list()).items.length === 1, 'Store visibility differs between workers.');
+        await checkTransfer(first, a.taskId);
         const planned = await first.submit({ ...input, idempotencyKey: 'planned' });
         await store.pause(namespace, 'destination', 'undefined', true);
         const planning = await store.claim(namespace, 'evaluation', { worker: 'conformance', taskId: planned.taskId });
@@ -46,6 +81,8 @@ export async function checkStore(store) {
         const claims = await Promise.all([store.claim(namespace, 'delivery', { worker: 'one', taskId: planned.taskId }),
             store.claim(namespace, 'evaluation', { worker: 'two', taskId: planned.taskId })]);
         assert(claims.filter(Boolean).length === 1, 'Store did not enforce overall flow concurrency.');
+        const { job } = claims.find(Boolean);
+        assert(await store.releaseClaim(job) && !await store.releaseClaim(job), 'An undispatched claim must be released exactly once.');
         await first.cancel(planned.taskId);
         const checkpointed = await first.submit({ ...input, idempotencyKey: 'acceptance' });
         const evaluation = await store.claim(namespace, 'evaluation', { worker: 'checkpoint', taskId: checkpointed.taskId });
@@ -67,6 +104,13 @@ export async function checkStore(store) {
         try { await first.retryDelivery(`${unprepared.taskId}:delivery:out`); }
         catch (error) { if (error?.code !== 'CONFLICT') throw error; retryRejected = true; }
         assert(retryRejected, 'Store allowed retry without a prepared payload.');
+        const retryable = await first.submit({ ...input, idempotencyKey: 'retryable' });
+        const ready = await store.claim(namespace, 'evaluation', { worker: 'recovery', taskId: retryable.taskId });
+        await store.commit(ready.job, { task: { plannedAt: Date.now() }, job: { state: 'acknowledged' },
+            jobs: [{ id: `${retryable.taskId}:delivery:out`, state: 'failed', payload: 1 }] });
+        const pending = await store.pendingJobs(namespace, ready.job.revision, { includeRecoverable: false });
+        assert(await store.pendingJobs(namespace, ready.job.revision, { includeRecoverable: true }) === pending + 1,
+            'Recovery queries must include failed deliveries with a prepared payload and retry allowance.');
         await store.aggregate(namespace, 'rule-one', () => ({ ruleId: 'one', state: 'pending' }), 1);
         await store.aggregate(namespace, 'rule-two', () => ({ ruleId: 'two', state: 'pending' }), 1);
         let rejected = false;

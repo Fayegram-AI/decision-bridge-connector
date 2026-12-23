@@ -49,36 +49,20 @@ for (const [name, factory] of stores) test(`${name}: export hash ordering is por
     } finally { await runner.close(); await store.close(); }
 });
 
-test('existing export cursors retain saved frames while value ordering metadata is upgraded', async () => {
+test('an out-of-range export cursor cannot advance a snapshot', async () => {
     const raw = createMemoryRepository(); const store = createExecutionStore(raw);
     const runner = createRunner({ ...settings, store });
     let lease;
     try {
         const original = await runner.run(input); lease = await runner.openSnapshot(original.taskId);
-        const frames = []; let after; let beforeChunk;
-        do {
-            beforeChunk = after;
-            const page = await runner.readExportFrames(lease.id, { after });
-            frames.push(...page.frames); after = page.next;
-        } while (frames.at(-1).type !== 'chunk');
-        const prefix = frames.at(-1);
-        // Earlier schema-v3 sessions have saved frames and a hash cursor, but no ordinals.
-        await raw.transaction(async tx => {
+        const { next } = await runner.readExportFrames(lease.id);
+        const saved = await raw.transaction(async tx => {
             const owner = await tx.get('owners', lease.id);
-            const { blobOrderVersion: _version, ...exportState } = owner.exportState;
+            const exportState = { ...owner.exportState, blobOrdinal: owner.exportState.blobCount + 1 };
             await tx.put('owners', { ...owner, exportState });
-            for (const row of await tx.find('records', { ownerId: lease.id, kind: 'export-blob' }, { limit: 1000 })) {
-                const { ordinal: _ordinal, ...previous } = row;
-                await tx.put('records', previous);
-            }
+            return exportState;
         });
-        assert.deepEqual((await runner.readExportFrames(lease.id, { after: beforeChunk })).frames, [prefix]);
-        do {
-            const page = await runner.readExportFrames(lease.id, { after, limit: 8 });
-            frames.push(...page.frames); after = page.next;
-        } while (after);
-        assert.deepEqual(hashes(frames), [...hashes(frames)].sort());
-        const imported = await runner.importTask(frames.map(encode), { flow: 'a' });
-        assert.equal((await store.get(imported.taskId, runner.namespace)).task.result, input.result);
+        await assert.rejects(runner.readExportFrames(lease.id, { after: next }), { code: 'INVALID_RECORD' });
+        assert.deepEqual((await raw.transaction(tx => tx.get('owners', lease.id))).exportState, saved);
     } finally { if (lease) await runner.closeSnapshot(lease.id); await runner.close(); await store.close(); }
 });

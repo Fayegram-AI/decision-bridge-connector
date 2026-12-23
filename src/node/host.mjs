@@ -1,9 +1,10 @@
+import { assertExecutionReport, assertRunnerSchema } from '../contracts.mjs';
 import { abortError, assert, bounded, ConnectorError, delay, publicError, getPath, validateSignal } from '../util.mjs';
 import { hostSources, PREPARED_LISTENER, SOURCE_PREFLIGHT, SUSPEND_LISTENER } from './source-recovery.mjs';
 import { ADMISSION_LIFETIME } from '../engine/admission-lifetime.mjs';
 import { overlapsListener } from './http-security.mjs';
 import { SOURCE_ACTIVE, sourceActivation } from './host-activation.mjs';
-import { acknowledgementFailure, replyFailure } from '../engine/receipts.mjs';
+import { acknowledgementFailure, captureAcknowledgement, captureReply, replyFailure } from '../engine/receipts.mjs';
 import { cleanupDiagnostic, cleanupError, startupCleanupError } from './cleanup.mjs';
 export const HOST_DEPLOYMENT = Symbol('host-deployment');
 
@@ -25,6 +26,7 @@ export async function prepareHost({ runner, sources = runner.sources ?? {}, aggr
     if (signal?.aborted) throw abortError('host-startup');
     validateHostRole(role);
     for (const value of [pollMs, maintenanceMs, drainMs]) assert(Number.isSafeInteger(value) && value > 0 && value <= 2147483647, 'Invalid host time limit.');
+    assertRunnerSchema(runner);
     const flows = signal ? await bounded(() => runner.ready, { signal, timeoutMs: 60000, stage: 'host-preparation' }) : await runner.ready;
     const sourceEntries = role === 'worker' ? [] : hostSources(sources, flows, aggregators, runner.capabilities?.durable);
     const listeners = [];
@@ -59,6 +61,7 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
     const cancelStartup = () => { controller.abort(); ingress.abort(); };
     signal?.addEventListener('abort', cancelStartup, { once: true });
     const errors = []; const failures = new Map(); const cleanupFailures = [];
+    const stoppedSources = new Set();
     function record(error, activity, cleanup = false) {
         if (controller.signal.aborted && !cleanup) return;
         const value = publicError(cleanupDiagnostic(error), cleanup ? activity : undefined); errors.push(value); if (errors.length > 32) errors.shift();
@@ -77,8 +80,11 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
     async function refreshSources() {
         for (const { name, source } of sourceEntries) if (source.health) {
             const activity = `source:${name}`;
+            if (stoppedSources.has(activity)) continue;
             try {
                 const health = await bounded(() => source.health(), { timeoutMs: 1000, stage: 'source-health' });
+                // A probe started before the iterator stopped cannot restore intake.
+                if (stoppedSources.has(activity)) continue;
                 assert(typeof health?.ready === 'boolean', 'Source health requires a ready flag.');
                 if (health.ready) failures.delete(activity);
                 else {
@@ -133,26 +139,29 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
                         assert(reply === undefined || typeof reply === 'function', 'Source reply must be callable.');
                         if (acknowledge !== undefined) {
                             assert(typeof acknowledge === 'function', 'Source acknowledgement must be callable.');
-                            assert(runner.capabilities.durable, 'Source acknowledgement requires durable admission.');
+                            assert(runner.capabilities.durable === true, 'Source acknowledgement requires durable admission.');
                         }
+                        const input = message.input;
                         const add = () => {
                             if (ingress.signal.aborted) throw abortError('admission');
-                            const event = message.input[message.input.kind];
+                            const event = input[input.kind];
                             return aggregator.add({
                                 source: aggregation.member ?? name, event,
-                                eventId: aggregation.eventIdPath === undefined ? message.input.idempotencyKey : getPath(event, aggregation.eventIdPath),
+                                eventId: aggregation.eventIdPath === undefined ? input.idempotencyKey : getPath(event, aggregation.eventIdPath),
                                 correlationKey: getPath(event, aggregation.correlationPath),
                             });
                         };
+                        const flow = aggregation ? undefined : input.flow;
                         const admitted = aggregation
                             ? await (runner[ADMISSION_LIFETIME] ? runner[ADMISSION_LIFETIME].track(add) : add())
-                            : await runner.submit(message.input, { source: name, signal: ingress.signal });
+                            : await runner.submit(input, { source: name, signal: ingress.signal });
+                        if (!aggregation) assertExecutionReport(admitted, runner.namespace, flow);
                         if (acknowledge) {
                             const invokeAcknowledgement = async () => {
                                 acknowledgementInvoked = true;
                                 try {
-                                    const value = await acknowledge.call(message, admitted);
-                                    externalAcknowledgement = ['failed', 'unknown', 'submitted'].includes(value?.status) ? value.status : 'acknowledged';
+                                    const value = captureAcknowledgement(await acknowledge.call(message, admitted), runner.store.limits?.maxBytes);
+                                    externalAcknowledgement = value.status;
                                     return value;
                                 } catch (error) {
                                     externalAcknowledgement = publicError(error).ambiguous === false ? 'failed' : 'unknown';
@@ -162,10 +171,7 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
                             if (admitted.taskId) {
                                 acknowledgement = await runner.acknowledge(admitted.taskId, invokeAcknowledgement, { timeoutMs: drainMs });
                             } else {
-                                const received = await bounded(invokeAcknowledgement, { timeoutMs: drainMs });
-                                assert(received?.status === undefined || ['acknowledged', 'submitted', 'unknown', 'failed'].includes(received.status),
-                                    'Invalid source acknowledgement receipt.', 'INVALID_RECEIPT');
-                                acknowledgement = { ...received, status: received?.status === 'submitted' ? 'unknown' : received?.status ?? 'acknowledged' };
+                                acknowledgement = await bounded(invokeAcknowledgement, { timeoutMs: drainMs });
                             }
                             const failure = acknowledgementFailure(acknowledgement);
                             if (failure) record(failure);
@@ -173,7 +179,8 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
                         if (reply) {
                             const disposition = admitted.taskId
                                 ? await runner.reply(admitted.taskId, (value, context) => reply.call(message, value, context))
-                                : await bounded(signal => reply.call(message, admitted, { signal }), { timeoutMs: 10000 });
+                                : captureReply(await bounded(signal => reply.call(message, admitted, { signal }),
+                                    { timeoutMs: 10000 }), runner.store.limits?.maxBytes);
                             const failure = replyFailure(disposition);
                             if (failure) record(failure);
                         }
@@ -186,7 +193,12 @@ export async function startHost({ runner, aggregators, role, pollMs, maintenance
                         record(error);
                     }
                 }
-            } catch (error) { if (!ingress.signal.aborted) record(error, `source:${name}`); }
+            } catch (error) {
+                if (!ingress.signal.aborted) {
+                    stoppedSources.add(`source:${name}`);
+                    record(error, `source:${name}`);
+                }
+            }
         })()));
     } } catch (error) {
         controller.abort(); ingress.abort();

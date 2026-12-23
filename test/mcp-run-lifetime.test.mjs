@@ -1,3 +1,4 @@
+import { runnerSchema } from './helpers/runner-schema.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -11,7 +12,7 @@ for (const action of ['run', 'submit']) for (const mode of ['host', 'request']) 
     const host = new AbortController(); const request = new AbortController();
     const entered = Promise.withResolvers(); const released = Promise.withResolvers();
     let signal;
-    const runner = { namespace: 'run-lifetime', ready: Promise.resolve({ a: {} }), get() {},
+    const runner = { ...runnerSchema, namespace: 'run-lifetime', ready: Promise.resolve({ a: {} }), get() {},
         async [action](_input, options) {
             signal = options.signal; entered.resolve();
             await released.promise;

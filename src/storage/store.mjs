@@ -1,18 +1,20 @@
-import { assert, ConnectorError, fingerprint, freeze, id, identifier, isRecord, placementLabels, snapshot, captureObject } from '../util.mjs';
+import { SCHEMA_VERSION } from '../contracts.mjs';
+import { assert, ConnectorError, fingerprint, freeze, id, identifier, isRecord, placementLabels, snapshot } from '../util.mjs';
 import { storeLimits } from './limits.mjs';
 import { deliveryDisposition, unconfirmedAcceptance } from '../engine/freshness.mjs';
-import { admissionKey, admissionPending } from './admission-retention.mjs';
-import { acceptedDisposition, validateReceipt } from '../engine/receipts.mjs';
-import { captureDeliveryResolution, captureEvaluationResolution } from '../engine/input-capture.mjs';
+import { admissionPending } from './admission-retention.mjs';
+import { acceptedDisposition } from '../engine/receipts.mjs';
+import { captureAdmission, captureWorkerUpdate } from './execution-writes.mjs';
+import { captureDeliveryResolution, captureEvaluationResolution, captureFinalCompletion } from '../engine/input-capture.mjs';
 import { createValueStorage } from './values.mjs';
 import { encodeRecord } from './record-codec.mjs';
 import { createInspection } from './inspection.mjs';
 import { createTransfers } from './transfers.mjs';
 import { storeLifetime } from './lifetime.mjs';
-import { hasRetryAllowance, needsRevision, recoveryAwareQueries, unsettled } from './revision-work.mjs';
+import { hasRetryAllowance, needsRevision, unsettled } from './revision-work.mjs';
 import { restoreUnstartedClaim } from './claim-release.mjs';
 import { createFollowUp } from './follow-up.mjs';
-import { mergeErrors } from './diagnostics.mjs';
+import { diagnosticIndex, errorEntries, mergeErrors } from './diagnostics.mjs';
 import { scanDueAggregates } from './aggregate-scan.mjs';
 
 const now = () => Date.now();
@@ -74,11 +76,11 @@ export function createExecutionStore(repository, options = {}) {
     }
     const store = storeLifetime({
         ...createTransfers(data, inspection, limits),
-        capabilities: Object.freeze({ ...data.raw.capabilities, schemaVersion: 3, atomicDeduplication: true, fencing: true,
-            dataParts: true, snapshots: true }),
+        capabilities: Object.freeze({ ...data.raw.capabilities, schemaVersion: SCHEMA_VERSION,
+            atomicDeduplication: true, fencing: true, dataParts: true, snapshots: true }),
         limits: Object.freeze(limits),
-        async admit(task, jobs, dedupKey) {
-            if (dedupKey) task = { ...task, admissionKey: dedupKey };
+        async admit(record, plannedJobs, dedupKey) {
+            let { task, jobs } = captureAdmission(record, plannedJobs, dedupKey);
             return staged(task.namespace, async stage => {
                 task = await encodeRecord('tasks', task, stage);
                 jobs = await Promise.all(jobs.map(job => encodeRecord('jobs', job, stage)));
@@ -91,14 +93,11 @@ export function createExecutionStore(repository, options = {}) {
                         if (duplicate && (duplicate.expiresAt > now() || existing?.state === 'active' || pendingOwner || await admissionPending(tx, existing, dedupKey))) {
                             // Derived work also binds whether it may deliver and which task it reuses.
                             const sameIntent = !existing || Boolean(existing.policyOnly) === Boolean(task.policyOnly) &&
-                                (task.source !== 'reprocess' || (existing.lineage?.parentId ?? null) === (task.lineage?.parentId ?? null));
+                                (task.source !== 'reprocess' || existing.lineage.parentId === task.lineage.parentId);
                             assert(duplicate.fingerprint === task.fingerprint && sameIntent, 'Idempotency key has different input or execution intent.', 'IDEMPOTENCY_CONFLICT');
                             assert(existing, 'Execution was retained as a deduplication tombstone.', 'EXECUTION_RETIRED');
-                            // Upgrade retained pre-owner records when their producer retries linkage.
-                            if (pendingOwner && !existing.admissionOwner) {
-                                existing.admissionOwner = task.admissionOwner; existing.admissionKey = dedupKey;
-                                await tx.put('tasks', existing);
-                            }
+                            assert(!pendingOwner || existing.admissionOwner?.kind === task.admissionOwner.kind &&
+                                existing.admissionKey === dedupKey, 'Internal admission ownership is missing or inconsistent.', 'INVALID_RECORD');
                             return freeze(existing);
                         }
                     }
@@ -118,8 +117,11 @@ export function createExecutionStore(repository, options = {}) {
                     if (await tx.count('tasks', { namespace: task.namespace, state: 'active' }) >= limits.maxPending)
                         throw new ConnectorError('RESOURCE_LIMIT', 'Admission capacity reached.', { retryable: true, ambiguous: false });
                     const chainKey = scope(task.namespace, `root:${task.rootId}`);
-                    const chain = await tx.get('controls', chainKey) ?? { id: chainKey, namespace: task.namespace, sequence: 0 };
-                    assert(chain.sequence < (task.lineage?.maxExecutions ?? task.plan.maxExecutions), 'Inherited flow chain execution limit reached.', 'RESOURCE_LIMIT');
+                    // Validation runs outside the transaction. Retirement may have removed the entire lineage.
+                    const chain = task.lineage.depth === 0 ? { id: chainKey, namespace: task.namespace, sequence: 0 }
+                        : await tx.get('controls', chainKey);
+                    assert(chain, 'The execution lineage has been retired.', 'EXECUTION_RETIRED');
+                    assert(chain.sequence < task.lineage.maxExecutions, 'Inherited flow chain execution limit reached.', 'RESOURCE_LIMIT');
                     chain.sequence++; await tx.put('controls', chain);
                     const sequenceId = scope(task.namespace, 'sequence');
                     const counter = await tx.get('controls', sequenceId) ?? { id: sequenceId, namespace: task.namespace, sequence: 0 };
@@ -229,13 +231,11 @@ export function createExecutionStore(repository, options = {}) {
                     if (typeof job.destination === 'string' &&
                         (await tx.get('controls', scope(namespace, `pause:destination:${job.destination}`)))?.paused) continue;
                     if (job.required === 0 && await tx.count('jobs', { namespace, kind, required: 0, state: 'active', leaseUntil: { gt: timestamp } }) >= limits.optionalConcurrency) continue;
-                    let task = await tx.get('tasks', job.taskId);
+                    const task = await tx.get('tasks', job.taskId);
                     if (await tx.count('jobs', { namespace, flow: job.flow, state: 'active', leaseUntil: { gt: timestamp } }) >= task.plan.concurrency) continue;
                     if (kind === 'delivery') {
-                        if (job.plan.when === 'failure' && job.eligibleAt === undefined && !job.attempts.length) {
-                            const ttl = task.plan.deliveryTtlMs ?? (await data.hydrate(tx, namespace, task.plan)).deliveryTtlMs;
-                            job.eligibleAt = timestamp; job.expiresAt = timestamp + ttl;
-                        }
+                        if (job.plan.when === 'failure') assert(Number.isFinite(job.eligibleAt) && Number.isFinite(job.expiresAt),
+                            'Failure notification has no eligibility window.', 'INVALID_RECORD');
                         const expiry = deliveryDisposition(task, job, timestamp);
                         if (expiry) {
                             job.state = expiry; await tx.put('jobs', job);
@@ -255,17 +255,6 @@ export function createExecutionStore(repository, options = {}) {
                     const rate = job.plan?.rate ?? task.plan.rate;
                     const rateKey = rate ? scope(namespace, `rate:${job.destination ?? job.flow}`) : null;
                     if (rateKey && (await tx.get('controls', rateKey, true))?.runAt > timestamp) continue;
-                    if (kind === 'failure' && job.error && !job.triggerRecovered) {
-                        // Earlier schema-v3 writers kept the triggering error only on this job.
-                        const origins = await tx.find('jobs', { namespace, taskId: job.taskId,
-                            kind: { in: ['evaluation', 'delivery', 'chain'] } }, { limit: 512 });
-                        const origin = origins.find(item => item.error?.$data?.sha256 &&
-                            item.error.$data.sha256 === job.error.$data?.sha256) ?? origins.find(item =>
-                            job.error.code === `${item.kind.toUpperCase()}_${item.state.toUpperCase()}`);
-                        if (origin) await followUp(tx, origin);
-                        task = await tx.get('tasks', job.taskId);
-                        job.triggerRecovered = true;
-                    }
                     const token = id('lease');
                     if (rateKey) {
                         await tx.put('controls', { id: rateKey, namespace, token, runAt: timestamp + Math.ceil(1000 / rate) });
@@ -278,7 +267,7 @@ export function createExecutionStore(repository, options = {}) {
                     await tx.put('jobs', job);
                     await advance(job);
                     const selectedTask = kind === 'delivery' ? task : kind === 'chain'
-                        ? { ...task, ...(task.lineage === undefined ? {} : { lineage: await data.hydrate(tx, namespace, task.lineage) }) } : await data.hydrate(tx, namespace, task);
+                        ? { ...task, lineage: await data.hydrate(tx, namespace, task.lineage) } : await data.hydrate(tx, namespace, task);
                     const selectedJob = { ...job, ...(job.plan ? { plan: await data.hydrate(tx, namespace, job.plan) } : {}),
                         ...(Object.hasOwn(job, 'payload') ? { payload: await data.hydrate(tx, namespace, job.payload) } : {}) };
                     return freeze({ job: selectedJob, task: selectedTask });
@@ -290,7 +279,7 @@ export function createExecutionStore(repository, options = {}) {
         async releaseClaim(claim) {
             return repository.transaction(async tx => {
                 const job = await tx.get('jobs', claim.id, true, claim.namespace);
-                if (job?.state !== 'active' || job.token !== claim.token) return false;
+                if (job?.state !== 'active' || job.token !== claim.token || !(job.leaseUntil > now())) return false;
                 if (!await restoreUnstartedClaim(tx, job)) return false;
                 await tx.put('jobs', job);
                 return true;
@@ -302,8 +291,9 @@ export function createExecutionStore(repository, options = {}) {
                 await tx.put('jobs', job);
             });
         },
-        async commit(claim, { task: patch, jobs = [], job: disposition = {} } = {}) {
-            if (disposition.acceptance !== undefined) validateReceipt(disposition.acceptance.receipt, limits.maxBytes);
+        async commit(claim, update) {
+            claim = { ...claim };
+            let { patch, jobs, disposition } = captureWorkerUpdate(update, limits.maxBytes);
             return staged(claim.namespace, async stage => {
                 patch = patch ? await encodeRecord('tasks', patch, stage) : undefined;
                 jobs = await Promise.all(jobs.map(job => encodeRecord('jobs', job, stage)));
@@ -313,6 +303,8 @@ export function createExecutionStore(repository, options = {}) {
                     const terminalChain = claim.kind === 'chain' && ['failed', 'expired'].includes(disposition.state);
                     if (terminalChain) await tx.lock(scope(claim.namespace, 'admission'));
                     const current = await owned(tx, claim);
+                    assert(current.namespace === claim.namespace && current.taskId === claim.taskId && current.kind === claim.kind,
+                        'The claim does not match the leased job.', 'STALE_LEASE');
                     if (disposition.acceptance !== undefined) {
                         assert(current.kind === 'delivery' && isRecord(disposition.acceptance) &&
                             typeof disposition.acceptance.attemptId === 'string' && disposition.acceptance.attemptId.length > 0 &&
@@ -333,11 +325,14 @@ export function createExecutionStore(repository, options = {}) {
                     if (patch) await tx.put('tasks', { ...task, ...patch,
                         ...(patch.errors === undefined ? {} : { errors: await mergeErrors(data, tx, task, patch.errors) }), updatedAt: now() });
                     for (const update of jobs) {
-                        const original = await tx.get('jobs', update.id);
-                        assert(original && original.taskId === task.id && (original.state === 'blocked' || original.state === 'skipped' && original.plan?.when === 'failure'), 'Delivery plan cannot be replaced after dispatch.');
+                        const original = await tx.get('jobs', update.id, false, current.namespace);
+                        assert(original?.kind === 'delivery' && original.namespace === current.namespace && original.taskId === task.id,
+                            'Delivery must belong to the leased execution.', 'INVALID_RECORD');
+                        assert(original.state === 'blocked' || original.state === 'skipped' && original.plan?.when === 'failure',
+                            'Delivery plan cannot be replaced after dispatch.');
                         const eligible = original.plan?.when === 'failure' && update.state === 'pending' && original.eligibleAt === undefined;
-                        const ttl = eligible ? task.plan.deliveryTtlMs ?? (await data.hydrate(tx, claim.namespace, task.plan)).deliveryTtlMs : 0;
-                        const timing = eligible ? { eligibleAt: now(), expiresAt: now() + ttl } : {};
+                        const eligibleAt = now();
+                        const timing = eligible ? { eligibleAt, expiresAt: eligibleAt + task.plan.deliveryTtlMs } : {};
                         await tx.put('jobs', { ...original, ...update, ...timing });
                         if (original.plan?.nextFlow && ['skipped', 'failed', 'expired', 'cancelled'].includes(update.state)) {
                             const chained = await tx.get('jobs', `${task.id}:chain:${original.plan.id}`);
@@ -383,7 +378,7 @@ export function createExecutionStore(repository, options = {}) {
         async mutateJob(namespace, jobId, operation, value) {
             // Operator evidence obeys the same JSON budget as recipient receipts.
             if (operation === 'resolve') value = captureDeliveryResolution(value, limits.maxBytes);
-            if (operation === 'completion') value = captureObject(value, ['receipt', 'evidence'], limits.maxBytes);
+            if (operation === 'completion') value = captureFinalCompletion(value, limits.maxBytes);
             return staged(namespace, async stage => {
                 const evidence = operation === 'completion' ? (await encodeRecord('jobs', { completion: value }, stage)).completion :
                     operation === 'resolve' ? (await encodeRecord('jobs', { receipt: value }, stage)).receipt : undefined;
@@ -438,7 +433,10 @@ export function createExecutionStore(repository, options = {}) {
                     }
                     job.state = job.state === 'unknown' || job.kind === 'delivery' && unconfirmedAcceptance(job) ||
                         job.state === 'active' && job.stage === 'invoked' ? 'unknown' : 'cancelled';
-                    job.token = null; await tx.put('jobs', job);
+                    if (job.attempts?.at(-1)?.status === 'in_flight')
+                        Object.assign(job.attempts.at(-1), { status: 'unknown', finishedAt: now() });
+                    job.token = null; job.leaseUntil = null;
+                    await tx.put('jobs', job);
                 }
                 await settle(tx, taskId);
             });
@@ -450,7 +448,9 @@ export function createExecutionStore(repository, options = {}) {
             const before = await repository.transaction(async tx => {
                 const task = await tx.get('tasks', taskId, true, namespace);
                 assert(task, 'Execution not found.', 'NOT_FOUND');
-                return { task, errors: await data.hydrate(tx, namespace, task.errors) };
+                const history = diagnosticIndex(task.errors).sha256;
+                const entries = await errorEntries(data, tx, task);
+                return { history, errors: await data.hydrate(tx, namespace, entries) };
             });
             return staged(namespace, async stage => {
                 const errors = before.errors.filter(error => error.stage !== 'evaluation');
@@ -465,8 +465,9 @@ export function createExecutionStore(repository, options = {}) {
                     assert(failure?.state !== 'active', 'Failure planning is active; retry reconciliation after it settles.', 'CONFLICT');
                     if (failure?.state === 'pending') await tx.put('jobs', { ...failure, state: 'skipped' });
                     const task = await tx.get('tasks', taskId, true);
-                    assert(task.errors?.$data?.sha256 === before.task.errors?.$data?.sha256, 'Evaluation history changed; retry reconciliation.', 'CONFLICT');
+                    assert(diagnosticIndex(task.errors).sha256 === before.history, 'Evaluation history changed; retry reconciliation.', 'CONFLICT');
                     Object.assign(job, jobPatch); Object.assign(task, taskPatch);
+                    delete task.plannedAt;
                     job.state = 'pending'; job.stage = 'reconciled'; job.token = null; job.leaseUntil = null; job.runAt = now();
                     await tx.put('tasks', task); await tx.put('jobs', job); await settle(tx, taskId);
                 });
@@ -496,10 +497,11 @@ export function createExecutionStore(repository, options = {}) {
                     const task = await tx.get('tasks', candidate.id, true);
                     if (!task || task.state !== 'complete' || !expired(task)) continue;
                     if (task.reply?.status === 'in_flight' || task.sourceAcknowledgement?.status === 'in_flight') continue;
-                    if (await admissionPending(tx, task, await admissionKey(task))) continue;
+                    if (await admissionPending(tx, task, task.admissionKey)) continue;
                     const jobs = await tx.find('jobs', { namespace, taskId: task.id }, { limit: 512 });
                     let retained = false;
-                    for (const job of jobs) if (job.orderingKey && ['failed', 'expired', 'cancelled'].includes(job.state) && job.plan.ordering.onFailure !== 'continue' &&
+                    // Each successor chooses whether a failed predecessor blocks dispatch.
+                    for (const job of jobs) if (job.orderingKey && ['failed', 'expired', 'cancelled'].includes(job.state) &&
                         await tx.count('jobs', { namespace, orderingKey: job.orderingKey, sequence: { gt: job.sequence }, state: { in: unsettled } })) retained = true;
                     if (retained) continue;
                     for (const job of jobs) await tx.remove('jobs', job.id);
@@ -538,9 +540,10 @@ export function createExecutionStore(repository, options = {}) {
             return repository.transaction(async tx => await tx.count('jobs', { namespace, revision, state: { in: unsettled } }) +
                 await tx.count('aggregates', { namespace, revision, required: 1 }));
         },
-        pendingJobs(namespace, revision, { includeRecoverable = false } = {}) {
+        pendingJobs(namespace, revision, options) {
+            assert(typeof options?.includeRecoverable === 'boolean', 'pendingJobs requires an explicit includeRecoverable setting.');
             return repository.transaction(async tx => {
-                if (!includeRecoverable) return tx.count('jobs', { namespace, revision, state: { in: unsettled } });
+                if (!options.includeRecoverable) return tx.count('jobs', { namespace, revision, state: { in: unsettled } });
                 // Select pending and failed jobs together so an operator retry
                 // cannot disappear by moving a job between separate scans.
                 const where = { namespace, revision, state: { in: [...unsettled, 'failed'] } };
@@ -597,6 +600,5 @@ export function createExecutionStore(repository, options = {}) {
             return repository.transaction(tx => scanDueAggregates(tx, namespace, runtimeRevision));
         },
     }, () => data.raw.close());
-    recoveryAwareQueries.add(store.pendingJobs);
     return store;
 }

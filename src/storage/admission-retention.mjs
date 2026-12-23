@@ -1,11 +1,4 @@
-import { fingerprint } from '../util.mjs';
-
 /** Internal producers can replay admission until their durable linkage is settled. */
-export async function admissionKey(task) {
-    return task?.admissionKey ?? (task?.input?.idempotencyKey
-        ? fingerprint([task.namespace, task.source, task.flow, task.input.idempotencyKey]) : null);
-}
-
 export async function admissionPending(tx, task, key, lock = false) {
     if (!task || !key) return false;
     const binding = task.admissionOwner;

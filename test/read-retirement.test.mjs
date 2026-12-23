@@ -33,7 +33,7 @@ test('PostgreSQL reports/export hold one execution view across retirement and re
         const client = await pool.connect();
         return { release: () => client.release(), async query(sql, parameters) {
             const result = await client.query(sql, parameters);
-            if (interception && sql.startsWith('SELECT value,data FROM dbc3_tasks WHERE id=$1') && parameters[0] === interception.taskId) {
+            if (interception && sql.startsWith('SELECT value,data FROM dbc4_tasks WHERE id=$1') && parameters[0] === interception.taskId) {
                 const hook = interception; interception = null; hook.entered.resolve(); await hook.release.promise;
             }
             return result;

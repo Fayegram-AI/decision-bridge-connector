@@ -18,7 +18,7 @@ assert.equal(lock.version, VERSION);
 assert.equal(lock.packages[''].version, VERSION);
 assert.equal(lock.packages[''].engines.node, manifest.engines.node, 'Node runtime requirements differ from the lockfile.');
 const coreVersion = manifest.dependencies['@fayegram-ai/decision-bridge'];
-assert.equal(coreVersion, '0.1.10', 'Connector requires the qualified Core SDK version.');
+assert.equal(coreVersion, '0.1.11', 'The Connector package requires Decision Bridge 0.1.11.');
 assert.equal(lock.packages[''].dependencies['@fayegram-ai/decision-bridge'], coreVersion);
 assert.equal(lock.packages['node_modules/@fayegram-ai/decision-bridge'].version, coreVersion);
 assert.equal(JSON.parse(await readFile('node_modules/@fayegram-ai/decision-bridge/package.json', 'utf8')).version, coreVersion);
@@ -37,7 +37,7 @@ for (const file of (await Promise.all(['src', 'bin', 'scripts', 'test', 'example
     const check = spawnSync(process.execPath, ['--check', file], { encoding: 'utf8', timeout: 10000 });
     assert.equal(check.status, 0, `${file}: ${check.stderr}`);
     const source = await readFile(file, 'utf8');
-    assert(!/@fayegram-ai\/decision-bridge\/(src|bin)\//.test(source), `Private Bridge import: ${file}`);
+    assert(!/@fayegram-ai\/decision-bridge\/(src|bin)\//.test(source), `Use a public Decision Bridge entry point in ${file}.`);
   } else if (file.endsWith('.json')) JSON.parse(await readFile(file, 'utf8'));
 }
 console.log('Syntax, JSON, version and public-import checks passed.');

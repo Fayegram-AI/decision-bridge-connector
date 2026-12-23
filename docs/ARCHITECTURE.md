@@ -2,32 +2,29 @@
 
 ## Package boundary
 
-Connectors is an embeddable execution runtime with transport adapters and a CLI/service host.
-It owns admission, flow configuration, application policies, delivery, scheduling, execution
-state, and transport lifecycles. An application can drive the SDK as one pipeline component;
-a persistent host can instead own intake and background scheduling.
+Use the SDK to submit and process work in your application. Use a persistent
+host when you need listeners or background workers. Both use the same runner
+to validate submissions, apply flow policies, schedule deliveries and save
+execution state.
 
-Built-in evaluators use Decision Bridge for provider requests, validation, inference,
-extraction, routing, and native Live interpretation. Custom evaluators can call other
-services and own their request/result contracts. The Connector pins the Decision Bridge version in `package.json`.
-The built-in adapters use its public exports and construct provider clients and routers
-in the application process.
+Built-in evaluators call Decision Bridge for decisions, extraction and routing.
+Custom evaluators define their own requests and results. The [Live integration](INTEGRATIONS.md#live)
+accepts notifications from a Decision Bridge controller.
 
-The portable engine depends on asynchronous domain store operations. Node-specific resources
-are constructed by `/node` or optional integration entry points. Providers and destinations
-run outside database transactions.
+The runner calls providers and destinations outside database transactions.
+If a worker stops during a call, check the [recovery rules](#state-and-recovery)
+before retrying. Import Node-specific resources from `/node` or the appropriate
+[integration entry point](../README.md#deployment-and-extension).
 
 ## Evaluator and route selection
 
-The caller or incoming binding selects a named flow, and that flow names its evaluator.
-Registering an evaluator makes it available for explicit bindings. It does not add automatic
-provider selection. `kind: 'result'` uses saved-result validation and skips evaluation.
+The caller or incoming binding selects a named flow. For requests and events, the
+flow names the evaluator to run. For `kind: 'result'`, the runner validates saved
+evidence and skips evaluation. A result-only flow can use a validator alone.
 
-A routed evaluator delegates provider/model selection to a configured Decision Bridge router.
-Concrete routes select one target; experimental auto mode selects among declared candidates
-using capability checks, rules/priorities, and an optional configured decision selector.
-An arbitrary external evaluator needs explicit selection logic or an adapter that satisfies
-the router's provider contract. See [evaluators and routing](EVALUATORS.md).
+A routed evaluator delegates provider and model selection to a Decision Bridge router.
+To use an external evaluator, bind it to a flow or adapt the service to the router's
+provider contract. See [evaluators and routing](EVALUATORS.md).
 
 ## Identity and authority
 
@@ -36,11 +33,12 @@ validator, template, policies, and outgoing connections. Callers cannot supply c
 executables, policy definitions, or extensions through submissions. Optional metadata overrides
 are allowlisted; locked values take precedence. Transport endpoints bind permitted flows.
 
+The runner captures flow definitions and registration revisions when you call `createRunner`.
 Startup checks extension methods, nonempty string revisions, evaluator/flow operation agreement,
 and timer limits before admitting work. Explicit validator names must resolve even when the
 evaluator can validate saved results. Default, locked and caller metadata use the same validation.
-Registration selectors must be explicit strings. An omitted validator uses the configured
-evaluator's saved-result validation; it cannot select another registration by name coercion.
+Use strings for registration names. When the flow omits `validator`, the runner uses
+the evaluator's `validateSaved` method for saved results.
 Request/event admission and saved-result validation require their selected evaluator or
 validator revision to remain available. Workers dispatch only explicitly registered callable
 evaluators and connectors matching their pinned revisions. Missing evaluator contracts fail
@@ -62,20 +60,40 @@ the key also binds the original task and whether delivery is enabled: `reprocess
 cannot reuse the same key for different intentions. Derived keys use the same nonempty identifier
 validation as submission keys. Active executions retain
 their deduplication protection beyond the configured deduplication period.
-Internal child and aggregation admissions also retain their task and admission identity while
-the owning chain or un-emitted group can replay admission. Settled owners reject stale attempts
-to create a new execution after deduplication expires.
+The store retains a child task and its deduplication key while a chain or
+aggregation group can retry admission. Once the chain or group settles, a
+late retry cannot create another execution even if the key has expired.
 
 Runtime revisions include evaluator, validator, policy, transform, connector, and flow configuration
 identity, including every reachable chained flow. A worker claims jobs whose saved revision
-matches its flow fingerprint. Environment-reference names participate in
-configuration identity; resolved secret values do not. Change a descriptor revision when rotating
-credentials changes recipient identity or behavior. Retain old configuration/modules while their
-work is pending, including across restarts.
+matches its flow fingerprint. Configured instances include the original descriptor
+in that fingerprint, including the names of `$env` references. Rotating an API key
+behind the same reference leaves the revision unchanged. If the new credentials
+change the account, recipient or behavior, increment the affected flow's `revision`.
+Keep the original configuration and modules available while work is pending.
+
+Configured decision, extraction and routing evaluators include model selection
+settings in their revisions, even when no model is bound. Changing a model, fallback model
+or native OpenRouter protocol through the same `$env` reference changes the
+affected revision. When a `fallbackModel` is configured, its effective fallback
+permission also participates.
+
+The revision also covers the following settings after environment references resolve.
+
+- Routing includes the default route, `policyRevision`, the `auto` policy
+  (including candidates, priorities and failover) and each concrete target's
+  operation, description and cooldown group.
+- Native OpenRouter operations use `providerPreferences` and OpenRouter chat
+  uses `parameters.provider`. The revision includes string lists for `order`,
+  `only`, `ignore` and `quantizations` and string values for `sort` and `data_collection`.
+
+For other settings supplied through environment references, update the flow
+revision when a change could affect queued work. For embedded evaluators,
+update the evaluator revision when changing a binding, protocol or behavior.
 
 Deploy one Connector release across the hosts that share a namespace. If flow fingerprints
 change, drain or reconcile pending work with the matching runtime. Pending tasks and
-aggregation groups retain their saved fingerprints. See [host upgrades](NODE.md#persistent-hosts).
+aggregation groups retain their saved fingerprints. See [workers in a shared namespace](NODE.md#workers-in-a-shared-namespace).
 
 ## State and recovery
 
@@ -104,9 +122,9 @@ Failure connections use a delivery TTL starting at first eligibility and bypass 
 freshness checks. Their retries and recovery keep that deadline. Each connection retains one
 notification lifecycle; later errors remain inspectable without resending a dispatched notification.
 Notification failures do not recursively activate the same failure connections.
-Thrown callback values are normalized to public errors before classification. Unclassified
-failures after provider or recipient invocation remain unknown; explicit definite rejection
-metadata retains its failure/retry meaning.
+The runner classifies callback errors using their rejection and retry metadata.
+When a provider or recipient may have acted, an unclassified error leaves the
+outcome `unknown`.
 Built-in validation and encoding rejections before dispatch are definite and non-retryable;
 see [outgoing contracts](INTEGRATIONS.md#outgoing-contracts).
 
@@ -124,9 +142,13 @@ For an `unknown` evaluation, call `resolveEvaluation(taskId, resolution)` with a
 audit reason. Use `status: 'succeeded'` with the recovered `result` (which may be `null`),
 or `status: 'failed'` when the provider confirms failure. The runner checks a recovered
 result against the original revision of the flow's validator or its evaluator's `validateSaved`
-method. A worker then resumes planning without another provider call. Only one of two competing
-resolutions can succeed. If a worker encounters an older
-reconciled record with neither a result nor evaluation failure evidence, it returns the task
+method. A routed evaluator has no `validateSaved` method. To recover a successful
+routed call, register a validator on the flow before admitting the request.
+Adding one later cannot validate an earlier job under its original revision.
+A confirmed failure requires a reason but no result validation.
+A worker then resumes planning without another provider call. Only one of two competing
+resolutions can succeed. If a worker encounters a reconciled record
+with neither a result nor evaluation failure evidence, it returns the task
 to `unknown` with an `INVALID_RESOLUTION` diagnostic.
 
 A connector may checkpoint confirmed acceptance through `context.onAcceptance(receipt)` before
@@ -168,8 +190,8 @@ of an evaluated request, the validator receives the normalized request as `valid
 including when normalization produced `null`. If the original context was a JSON object,
 its other fields are also available.
 Validators can edit their working copy while the execution retains the original evidence.
-Reprocessing, redelivery and reevaluation load task evidence without hydrating retained delivery
-payloads or receipts. An unavailable job body does not prevent deriving work from intact task evidence.
+You can reprocess, redeliver or reevaluate a task from intact task evidence even
+when a delivery payload or receipt is unavailable.
 `preview`, `reprocess`, `redeliver` and `reevaluate` accept an optional `signal` in their options;
 `resolveEvaluation` accepts it in an optional third argument. Cancellation interrupts preparation
 before admission or reconciliation writes. If preparation fails or is cancelled after preview
@@ -194,20 +216,17 @@ caller receives the most recent observed summary if available. The default `wait
 cancellation returns to the queue.
 `unknown` and `held` require intervention and remain retained. A caller wait timeout does not cancel
 durably admitted work. Explicit cancellation fences claims; an invoked effect may remain unknown.
-PostgreSQL cancellation waits for locked job rows before applying its fencing changes. Internal
-admission locks its owner while checking authorization, so owner settlement and new admission
-have a defined transaction order.
-Cancellation uses that admission lock to preserve the ID of an already-admitted child. It fences
-an unadmitted child without cancelling existing children. A parent's acknowledged chain records
-admission, independently of the child's eventual processing outcome.
+On PostgreSQL, cancellation can wait for locked job rows. The store coordinates
+cancellation with child admission. If cancellation wins, the child cannot start.
+If admission wins, the parent keeps the child ID and the child continues independently.
+An acknowledged chain confirms admission. Check the child's own report for its outcome.
 
 Global evaluation, delivery, optional-delivery, per-flow, and per-destination bounds are coordinated
 by the store. A flow or destination can be paused. The flow concurrency bound counts all active,
 unexpired evaluation, delivery, chain and failure-planning jobs together, including compatible
 workers from other generations.
-Flow claim locks use a consistent order across job kinds, before locking selected job rows.
-Selection under those locks checks the current job state and due time.
-Existing work above a lowered limit drains before more jobs are claimed.
+When you lower a concurrency limit, existing jobs continue. Workers wait for
+capacity before claiming more jobs.
 Fixed interval rate controls use persisted next dispatch times. Built-in stores restore the
 prior queue state and release the rate reservation when a caller abandons a claim before
 dispatch or recovery finds its lease expired before the first execution write. Rates must be
@@ -219,10 +238,12 @@ continue after failure; retention preserves a failed predecessor while later ord
 Local files and processes require placement labels so only workers with those resources claim them.
 Namespaces, worker IDs and placement labels use nonempty printable identifiers of at most 256
 characters. Worker placements must be a unique array; the runner captures its labels at construction.
-Claims use exact label membership. Pause/resume operations require a valid flow or destination
-identifier before changing controls.
-Destination pauses affect only jobs with that destination; destinationless evaluation, failure
-planning and chain jobs continue to use their flow controls.
+Claims use exact label membership. To pause a flow, call `runner.pause('flow', flowName)`
+with its configured name. To pause a destination, select a connection from
+`(await runner.ready)[flowName].connections` and call
+`runner.pause('destination', connection.destinationKey)`. Pass `false` as the third
+argument to resume. Connections with the same connector and destination share a key.
+Evaluation, failure planning and chain jobs continue to use their flow controls.
 
 `maxAgeMs` is checked during output planning and again before dispatch, including retries.
 Business outputs whose evidence ages out while queued follow the flow's `stale: 'hold'|'expire'` setting without
@@ -236,8 +257,8 @@ consumes capacity until reconciled. Maintenance removes bounded pages; hosts run
 Task and deduplication retirement cursors advance across retained records and wrap after the
 last page, so retained work cannot indefinitely hide later eligible records.
 `limits.pageSize` sets the default list-page size from 1 through 100, with a default of 100.
-An explicit list `limit` overrides it up to 100. Internal claim, maintenance and recovery page
-sizes, and snapshot data reads, are independent of this listing default.
+An explicit list `limit` overrides it up to 100. This setting leaves claim,
+maintenance, recovery and snapshot page sizes unchanged.
 The store's `maxBytes` budget applies independently to each admitted value, normalized
 request/result, policy decision, outgoing payload, receipt body and operator evidence value.
 Metadata and diagnostics have separate bounds; execution size is not a per-value bound.
@@ -257,7 +278,7 @@ the same transaction that writes the task. Use a new ID and `expiresAt` for each
 reservation, then settle that ID with its outcome. External effects that ignore cancellation
 may still finish after expiry; fencing protects stored state, not the external recipient.
 
-Custom stores must also preserve internal `admissionOwner` bindings. While a referenced chain
+Custom stores must also preserve `admissionOwner` bindings. While a referenced chain
 job remains unresolved or a matching aggregation group remains un-emitted, `admit` must retain
 its deduplication identity and `maintain` must retain its admitted task. Import bindings identify
 the verified session by `id`; admission requires its live pending owner, matching destination
@@ -279,9 +300,8 @@ groups retain their service generation until emission or discard. Late evidence 
 a new correlation key for a new group. There is no implicit event-time watermark or majority-vote
 aggregation. See [incoming connections](INCOMING.md).
 
-Due-group queries select the owning rule generation and exclude already emitted groups. A blocked
-rule cannot consume another rule's bounded work page. Ownership indexes are written when
-a group is inserted or updated.
+Each rule generation processes its own page of due, un-emitted groups. A blocked
+rule leaves other rules free to process their groups.
 
 A connection's `nextFlow` explicitly maps a captured downstream response into an event submission.
 The target must accept events and perform its own mapping/validation. Child admission is durable
@@ -314,12 +334,11 @@ links an existing child if an earlier admission succeeded but its response was l
 
 Custom stores used with chaining must implement `findChildAdmission(namespace, chainClaim)`.
 Use the indexed deduplication key derived from `[namespace, 'chain', nextFlow, chainJobId]`,
-validate the active owner lease/token, and return its retained child ID or null. New internal
-admissions must validate the owner's token, lease, current attempt budget, and deadline in the
+validate the active owner lease and token, and return the retained child ID or `null`.
+New child admissions must validate the owner's token, lease, current attempt budget, and deadline in the
 same transaction as insertion. Terminal chain commits must serialize with admission and link
 an existing child before recording failure or expiry. Retention must preserve both that child
-and its deduplication record while linkage is unsettled. The built-in stores provide these
-operations without additional database tables.
+and its deduplication record until the parent records the link.
 
 Chain retry settings are part of the runtime fingerprint for that flow and any upstream
 flow that reaches it. The fingerprint also includes the saved schema version. Retain the
@@ -333,7 +352,7 @@ namespace-wide admission check and do not consume a named rule's quota. Retireme
 share a group lock and recheck the retained record before deletion. An updater that finds its
 group retired must pass the new-group capacity check before recreating it.
 
-The built-in stores index aggregation `ruleId`. See [schema compatibility](DATA.md#schema-boundary)
+The built-in stores index aggregation `ruleId`. See [schema requirements](DATA.md#schema-boundary)
 when reusing a store or importing an archive.
 
 ## Observability and operating limits

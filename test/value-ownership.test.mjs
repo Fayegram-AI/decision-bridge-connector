@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { createMemoryRepository } from '../src/storage/memory.mjs';
 import { createValueStorage, CHUNK_BYTES } from '../src/storage/values.mjs';
@@ -12,7 +13,7 @@ test('shared values and index descendants survive until their last owner is remo
         const app = await stage.put([body], 'json'); const index = await stage.put([body], 'index');
         assert.notEqual(app.$data.id, index.$data.id, 'Opaque JSON must not share index ownership semantics.');
         await values.transaction(async tx => {
-            await tx.insert('tasks', { id: 'one', namespace: 'ownership', value: index });
+            await tx.insert('tasks', { ...rootTask('one'), namespace: 'ownership', value: index });
             await tx.insert('records', { id: 'two', namespace: 'ownership', value: index });
         });
         await stage.close();
@@ -34,7 +35,7 @@ test('value garbage collection progresses past a full page of retained owners', 
         // Sort physical IDs to place all unowned values after the first GC page.
         refs.sort((a, b) => a.$data.id.localeCompare(b.$data.id));
         await values.transaction(async tx => {
-            for (const [index, value] of refs.slice(0, 105).entries()) await tx.insert('tasks', { id: String(index), namespace: 'gc-progress', value });
+            for (const [index, value] of refs.slice(0, 105).entries()) await tx.insert('tasks', { ...rootTask(String(index)), namespace: 'gc-progress', value });
         });
         await stage.close();
         for (let pass = 0; pass < 4; pass++) await values.maintain('gc-progress');
@@ -49,7 +50,7 @@ test('expired stages cannot acquire fresh pins on existing values', async t => {
     const raw = createMemoryRepository(); const values = createValueStorage(raw, storeLimits({ transferIdleMs: 10 })); let clock = Date.now();
     t.mock.method(Date, 'now', () => clock);
     const first = await values.stage('stage'); const body = await first.put(1);
-    await values.transaction(tx => tx.insert('tasks', { id: 'keep', namespace: 'stage', body })); await first.close();
+    await values.transaction(tx => tx.insert('tasks', { ...rootTask('keep'), namespace: 'stage', body })); await first.close();
     const expired = await values.stage('stage'); clock += 11;
     try {
         await values.maintain('stage'); await assert.rejects(expired.put(1), { code: 'TRANSFER_EXPIRED' });

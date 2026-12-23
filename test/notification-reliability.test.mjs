@@ -38,6 +38,23 @@ for (const [name, factory] of stores) {
         } finally { await runner.close(); await store.close(); }
     });
 
+    test(`${name}: terminal notification plans are never transformed a second time`, async () => {
+        const store = await factory(); let transforms = 0;
+        const runner = createRunner({ store, namespace: `notification-${crypto.randomUUID()}`, validators: { v: validator },
+            connectors: { sink: createCallbackConnector(() => assert.fail('No payload is available')) },
+            transforms: { render: { revision: '1', execute() { transforms++; throw new ConnectorError('RENDER', 'Invalid notification.'); } } },
+            flows: { a: { revision: '1', inputs: ['result'], validator: 'v', connections: [
+                output('bad', 'sink', { encoding: 'text' }),
+                output('notice', 'sink', { when: 'failure', payload: 'failure', transforms: [{ type: 'module', name: 'render' }] }),
+            ] } } });
+        try {
+            const report = await runner.run({ flow: 'a', kind: 'result', result: 17 }, { waitFor: 'settled' });
+            assert.equal(transforms, 1);
+            assert.equal(report.errorCount, 2);
+            assert.deepEqual(report.deliveryCounts, { failed: 2 });
+        } finally { await runner.close(); await store.close(); }
+    });
+
     test(`${name}: stale evidence activates a fresh diagnostic notification`, async () => {
         const store = await factory(); const notices = [];
         const runner = createRunner({ store, namespace: `notification-${crypto.randomUUID()}`, validators: { v: validator }, connectors: {

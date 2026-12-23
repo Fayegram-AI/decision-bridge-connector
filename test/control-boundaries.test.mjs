@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rootTask } from './helpers/root-task.mjs';
 import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createMemoryStore, createCallbackConnector, createRegistry } from '../src/index.mjs';
@@ -26,7 +27,7 @@ test('runner identity and placement settings reject malformed values before reso
         assert.throws(() => createRunner({ ...identity, flows, validators,
             get store() { storeRead = true; return createMemoryStore(); } }), { code: 'CONFIGURATION_ERROR' });
         assert.equal(storeRead, false);
-        await assert.rejects(createConfiguredRunner({ schemaVersion: 3, ...identity, flows,
+        await assert.rejects(createConfiguredRunner({ schemaVersion: 4, ...identity, flows,
             validators: { v: { type: 'schema', options: { schema: {} } } }, connectors: { probe: { type: 'probe' } } },
         { registry: registry() }), { code: 'CONFIGURATION_ERROR' });
         assert.equal(resources, 0);
@@ -41,7 +42,7 @@ test('runner identity and placement settings reject malformed values before reso
 for (const [name, factory] of stores) test(`${name}: worker labels remain fixed and claims require exact placement membership`, async () => {
     const store = await factory(); const placements = ['not-local']; let sends = 0;
     const options = { store, namespace: `placement-${crypto.randomUUID()}`, placements, validators,
-        connectors: { sink: { name: 'local', revision: '1', capabilities: { direction: 'outgoing', runtime: 'node', local: true },
+        connectors: { sink: { name: 'local', revision: '1', capabilities: { direction: 'outgoing', runtime: 'node', acknowledgement: 'accepted', local: true },
             send() { sends++; return { status: 'acknowledged' }; } } },
         flows: { a: { ...flows.a, connections: [{ id: 'out', connector: 'sink', when: 'always', payload: 'raw-result', placement: 'local' }] } } };
     const original = createRunner(options); let local;
@@ -68,7 +69,8 @@ for (const [name, factory] of stores) test(`${name}: pause rejects invalid targe
     try {
         for (const type of ['flow', 'destination']) for (const target of [undefined, null, '', 1, {}, 'bad\nname', 'x'.repeat(257)])
             await assert.rejects(runner.pause(type, target), { code: 'CONFIGURATION_ERROR' });
-        await runner.pause('destination', 'undefined');
+        await assert.rejects(runner.pause('destination', 'undefined'), { code: 'CONFIGURATION_ERROR' });
+        await assert.rejects(runner.pause('flow', 'missing'), { code: 'CONFIGURATION_ERROR' });
         await runner.pause('flow', 'a');
         const a = await runner.submit({ flow: 'a', kind: 'result', result: 1 });
         assert.equal(await runner.tick({ taskId: a.taskId }), 0);
@@ -89,8 +91,8 @@ for (const [name, factory] of stores) test(`${name}: destination pause cannot st
     try {
         for (const [index, kind] of ['evaluation', 'failure', 'chain', 'delivery'].entries()) {
             const taskId = `task-${namespace}-${index}`;
-            await store.admit({ id: taskId, namespace, flow: 'a', state: 'active', rootId: taskId,
-                plan: { concurrency: 10, maxExecutions: 1 } }, [{ id: `${taskId}:job`, taskId, namespace, flow: 'a', kind,
+            await store.admit({ ...rootTask(taskId, { concurrency: 10 }), namespace, flow: 'a', state: 'active' },
+                [{ id: `${taskId}:job`, taskId, namespace, flow: 'a', kind,
                 state: 'pending', createdAt: 0, runAt: 0, priority: 0, required: 1, expiresAt: Date.now() + 60000,
                 attempts: [], plan: { dependsOn: [] }, ...(kind === 'delivery' ? { destination: 'undefined' } : {}) }]);
         }

@@ -1,37 +1,51 @@
 # Node CLI and service
 
-The CLI and persistent hosts drive the same runner exposed by the embedded SDK. A CLI
-command loads trusted configuration, constructs its store/evaluators/connectors, invokes
-the operation, and closes resources it owns. Built-in evaluator types construct the
-corresponding Bridge, provider, or router in the process; custom extensions can call an
-external service directly. See [evaluators and routing](EVALUATORS.md).
+Use the CLI for a single request or batch, and `serve` for listeners and background
+workers. Both run the flows defined in your configuration. Use a persistent store
+if a later command needs to inspect or resume an execution.
 
 ## Configuration
 
-Configuration uses `schemaVersion: 3`, named `flows`, and optional registries for `evaluators`,
+Configuration uses `schemaVersion: 4`, named `flows`, and optional registries for `evaluators`,
 `validators`, `policies`, `transforms`, `connectors`, and `incoming`. Each registry instance has
-`type` and `options`. Relative extension paths, SQLite filenames, file and spool locations,
-and explicitly configured process working directories resolve from the configuration directory.
+a `type` and accepts `options` specific to that type. Relative extension paths, SQLite
+filenames, file and spool locations, and explicitly configured process working
+directories resolve from the configuration directory.
 Processes receive their argument strings literally. An incoming process defaults to the
 configuration directory. An outgoing process with no `cwd` inherits the host's working directory.
-Credentials can use `{ "$env": "VARIABLE_NAME" }` references
-inside trusted instance options. Offline `config inspect` keeps references unresolved; full
-startup validates registrations, flow bindings, policies, and output schemas.
+Use `{ "$env": "VARIABLE_NAME" }` in trusted instance options to keep credentials
+out of configuration files. `config inspect` shows flow settings without resolving
+references or opening integrations. Starting the runner validates registrations,
+flow bindings, policies and output schemas.
 Configuration files must contain valid UTF-8 JSON and fit within 4 MiB; reading stops
 when the byte limit is exceeded. Environment references require a nonempty string name.
 
 Built-in decision, extraction and routing evaluators discover default credentials
 from the configured runner's `env` option, or `process.env` when it is omitted.
-They accept the provider's conventional variable and its `DECISION_BRIDGE_` alias:
-`TYPESAFE_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`,
-`CLOUDFLARE_API_TOKEN`, or `ANTHROPIC_API_KEY`. Cloudflare REST also requires
-`CLOUDFLARE_ACCOUNT_ID`, with the same alias rule. A defined prefixed value takes
-precedence, including an invalid empty value; `GOOGLE_API_KEY` is not a Gemini alias.
+Each variable also accepts the `DECISION_BRIDGE_` prefix. A defined prefixed
+value takes precedence, even if it is empty.
+
+| Provider type | Variables for default discovery |
+| --- | --- |
+| `jev` | `TYPESAFE_API_KEY` |
+| `openai-decisions`, `openai-compatible` | `OPENAI_API_KEY` |
+| `gemini-decisions` | `GEMINI_API_KEY` (`GOOGLE_API_KEY` is ignored) |
+| `openrouter-decisions`, `openrouter-extraction`, `openrouter` | `OPENROUTER_API_KEY` |
+| `cloudflare-decisions`, `cloudflare-extraction` over REST | `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` |
+| `anthropic` | `ANTHROPIC_API_KEY` |
+
 Explicit `apiKey`/`accountId` values take precedence. A `$env` reference selects
 exactly its named variable and fails if it is missing or empty. Use explicit
 credentials or references for third-party endpoints; default discovery is limited
 to the provider's official origin. Lazy route configurations capture credentials
 at runner construction. Supplying `env: {}` prevents ambient credential discovery.
+
+Set `allowModelFallback` on `options.provider` for a direct evaluator or on
+`options.routing` for a router. An explicit boolean takes precedence over the
+runner's `DECISION_ALLOW_MODEL_FALLBACK` string (`true` or `false`). The default
+is enabled. The runner captures this permission at startup, including for lazy
+routes. Use [model bindings](EVALUATORS.md#model-selection) to keep a specific
+model across requests.
 
 `loadConfig(path, { signal })`, `createConfiguredRunner`, `createHost` and
 `createService` accept startup cancellation signals. Cancellation interrupts pending
@@ -85,16 +99,22 @@ Single JSON input and each JSONL record have a 1 MiB wire limit, independent of 
 `limits.maxBytes`. Raising the store limit does not raise the CLI input limit. Streaming
 `import` uses the separate [transfer limits](DATA.md#limits-and-storage).
 Use `--flow NAME --kind request|event|result` to submit a value without a submission envelope.
+When a saved result requires `validation.request`, omit `--kind` and pass the
+[full submission](DATA.md#saved-model-evidence) to `--input`. The `--kind result`
+shorthand treats the entire input as the result.
 `listen NAME` selects a source by its name in `incoming`.
-Stdout carries JSON for single commands, JSONL for batch results, and NDJSON frames for
-exports. Help and version print text. Diagnostics use stderr. Exit code 0 indicates
-command success, including a policy review or abstention. An execution report with
-`status: 'running'` can also exit 0. Scripts that need a business outcome should
-read the report.
-The CLI returns 1 for a failed, partial, unknown, or cancelled execution, a runtime or
-integration failure, or a batch containing a line error or one of those execution outcomes.
-It returns 2 for invalid arguments, single-input validation errors, or invalid configuration,
-and 130 when interrupted by a signal.
+
+Stdout carries JSON for single commands, JSONL for batch results and NDJSON frames for
+exports. Help and version print text. Diagnostics use stderr. To decide whether to
+take action, read the report and the policy outcome.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The command succeeded. The policy may have abstained or requested review, or the execution may still be running. |
+| `1` | An execution failed, partially completed, was cancelled or has an unknown outcome. Runtime and integration failures and batches with any such outcome or line error also return 1. |
+| `2` | Invalid arguments, invalid configuration or a single-input validation error. |
+| `130` | A signal interrupted the command. |
+
 Reply modes and final-policy names are checked before execution operations admit or change work.
 Cancellation interrupts blocked stdout writes, and diagnostic write failures cannot prevent cleanup.
 Interruption also cancels validation for preview, derived admissions and evaluation reconciliation
@@ -114,7 +134,8 @@ A one-shot command drains work it has already started during shutdown. Use servi
 hosting to keep processing queued deliveries independently of the command.
 
 Administrative commands are `retry DELIVERY_ID`, `resolve DELIVERY_ID`, `completion DELIVERY_ID`,
-`cancel TASK_ID`, `reprocess TASK_ID`, `redeliver TASK_ID --flow NAME`, `reevaluate TASK_ID`,
+`resolve-evaluation TASK_ID`, `cancel TASK_ID`, `reprocess TASK_ID`,
+`redeliver TASK_ID --flow NAME`, `reevaluate TASK_ID`,
 `export TASK_ID` (NDJSON stdout), `import --flow NAME` (NDJSON input), `recover`, `maintain`, `pause FLOW`, and `resume FLOW`.
 
 `retry` requeues a definite failure with a saved payload and remaining retry allowance.
@@ -125,6 +146,12 @@ revision dispatches the delivery. Use `status TASK_ID` to check the outcome.
 reads `{ "status": "completed" }` or `{ "status": "failed" }`. `--options FILE` supplies operation
 options such as a list cursor/limit or destination pause settings. Keep unknown outcomes held
 until receipt evidence supports resolution.
+
+To pause a destination, run `config inspect --config config.json` and find the
+`destinations` entry for the flow and connection ID. Copy its `destinationKey` as
+`KEY` and save `{"type":"destination"}` in `destination.json`. Run
+`pause KEY --config config.json --options destination.json`. Use `resume` with
+the same arguments to allow deliveries again.
 
 `resolve-evaluation TASK_ID` settles an `unknown` evaluation after you check the provider's
 outcome. Supply a nonblank reason and the recovered result, for example
@@ -147,10 +174,19 @@ expired leases, flush aggregation windows, and maintain retention.
 Maintenance operations report failures independently: a failed aggregation rule cannot prevent
 other rules from flushing or prevent retention maintenance from running.
 
-Keep all ingress and worker hosts that share a namespace on the same Connector release.
-For a package upgrade, stop intake, shut down the hosts, start hosts with the updated
-package, then resume intake. See [runtime revisions](ARCHITECTURE.md#identity-and-authority)
-for queued work across configuration changes.
+### Workers in a shared namespace
+
+Workers claim jobs with a matching [runtime revision](ARCHITECTURE.md#identity-and-authority).
+The [storage schema](DATA.md#schema-boundary), flow definition and
+[model bindings](EVALUATORS.md#model-selection) contribute to this revision.
+
+Before changing a flow, pause intake and let matching workers finish pending jobs,
+aggregation groups, spool claims and source acknowledgements. Reconcile unknown
+evaluations against provider records. Keep the matching validator and evaluator
+available for saved results. Resume intake when workers for the configured flows
+are ready.
+
+### Health and shutdown
 
 `host.health()` reports readiness, bounded recent errors, queue counts, and age. Shutdown first
 stops ingress, then drains workers within `drainMs`; noncooperative sources are bounded. Ownership
@@ -169,9 +205,9 @@ Messages with an acknowledgement callback require durable storage before admissi
 
 Spool polling advances through sorted pages of queued files and wraps, so retryable files in an
 earlier page cannot indefinitely hide later input. Processing-lease recovery has its own cursor.
-New spool claims use short directories containing the original file, preserving long and Unicode
-filenames through retries and archival. Recovery also accepts earlier flat claim files. Keep
-processing, processed and quarantine entries intact when restarting a source.
+Spool claims use short directories containing the original file, preserving long and Unicode
+filenames through retries and archival. Recovery scans claim directories under
+`.processing`. Keep processing, processed and quarantine entries intact when restarting a source.
 Claimed entries must be regular files. Intake verifies the file identity before reading from
 its opened handle; symbolic links, nonregular entries and changed identities are quarantined.
 On Windows, spool sources require libuv 1.51 or later, included in Node 22.17 and Node 24.2.
@@ -227,9 +263,9 @@ Storage identity compares resolved settings, the store factory revision, and the
 JSON property order has no effect. PostgreSQL identity also includes `PG*` driver environment
 defaults. Changes to these values, including declared credentials, require a restart. A storage
 identity mismatch rejects reload before stopping current ingress. Custom store factories must
-declare settings and revisions for external state that can change their storage target. For
-custom stores, the service can inspect retained executions through the existing store read
-methods to identify recoverable deliveries.
+declare settings and revisions for external state that can change their storage target.
+The service uses `pendingJobs(namespace, revision, { includeRecoverable: true })`
+to identify work that still needs a worker during reload.
 Live reload may keep or raise `limits.maxBytes`; lowering it fails before ingress cutover
 because replacement workers must remain able to read retained evidence. Other resource limits
 can change independently. Plan a lower-budget deployment separately, accounting for existing
